@@ -1,6 +1,6 @@
 /* Offline support. Caches only the app's own files (never your media, which lives in
    the phone's database). Bump VERSION when you change any app file so phones refresh. */
-const VERSION = 'shelf-v1';
+const VERSION = 'shelf-v2';
 const SHELL = [
   './', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png',
@@ -8,7 +8,7 @@ const SHELL = [
 ];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', e => {
@@ -27,7 +27,7 @@ self.addEventListener('fetch', e => {
   if (new URL(req.url).origin !== self.location.origin) return;
   e.respondWith(
     caches.match(req, { ignoreSearch: true }).then(hit => {
-      const fresh = fetch(req).then(res => {
+      const fresh = fetch(req.url, { cache: 'no-cache' }).then(res => {
         if (res && res.ok) { const copy = res.clone(); caches.open(VERSION).then(c => c.put(req, copy)); }
         return res;
       }).catch(() => hit || (req.mode === 'navigate' ? caches.match('index.html') : undefined));

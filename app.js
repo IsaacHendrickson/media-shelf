@@ -288,7 +288,7 @@ function TagEditor({ tags = [], onChange = () => {}, placeholder = 'Add a tag', 
     if (!list.length) chips.append(h('span', { class: 'hint' }, 'No tags yet'));
     const q = normTag(input.value);
     const opts = [...tagCounts()].filter(([t]) => !list.includes(t) && (!q || t.includes(q))).sort(byCount).slice(0, 10);
-    sugg.replaceChildren(...opts.map(([t]) => h('button', { class: 'tag sug', type: 'button', onpointerdown: e => e.preventDefault(), onclick: () => add(t) }, '+ ' + t)));
+    sugg.replaceChildren(...opts.map(([t]) => h('button', { class: 'tag sug', type: 'button', onpointerdown: e => e.preventDefault(), onmousedown: e => e.preventDefault(), onclick: () => add(t) }, '+ ' + t)));
   }
   function add(raw) {
     let changed = false;
@@ -488,30 +488,108 @@ async function shareItems(ids) {
   await shareFiles(files);
 }
 
-/* ---------- viewer ---------- */
-let vToken = 0, vUrl = null, vBlob = null;
-function dropViewerMedia() {
-  if (vUrl) { URL.revokeObjectURL(vUrl); vUrl = null; }
-  vBlob = null;
-  $('vMedia').replaceChildren();
+/* ---------- viewer: a strip of up to three slides (previous, current, next) ---------- */
+const vs = { recs: new Map(), order: [], timer: 0 };
+const track = $('vTrack');
+const reduceMotion = () => window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+function recFor(id) {
+  let r = vs.recs.get(id);
+  if (!r) {
+    r = { id, el: h('div', { class: 'v-slide' }), url: null, purl: null, blob: null, vid: null, poster: null, active: false, dead: false };
+    vs.recs.set(id, r);
+    loadSlide(r);
+  }
+  return r;
 }
-function openViewer(id) {
-  S.viewList = visible().map(i => i.id);
-  S.viewing = id;
-  viewerLast = document.activeElement;
-  $('viewer').hidden = false;
-  document.body.classList.add('noscroll');
-  showViewer();
-  $('vClose').focus();
+const cantShow = r => { if (!r.dead) { r.vid = null; r.el.replaceChildren(h('p', { class: 'v-note' }, "This phone can't show this file, but it is saved. Use Share to export it.")); } };
+async function loadSlide(r) {
+  const it = S.byId.get(r.id);
+  if (!it) return;
+  r.el.replaceChildren(h('p', { class: 'v-note' }, 'Loading…'));
+  if (it.kind === 'video') {
+    // Neighbouring videos show their preview only; the real video loads when it becomes current.
+    r.poster = h('div', { class: 'v-poster' });
+    r.el.replaceChildren(r.poster);
+    if (it.thumb) {
+      try {
+        const tb = await dbGet('thumbs', r.id);
+        if (!r.dead && tb) { r.purl = URL.createObjectURL(tb); r.poster.replaceChildren(h('img', { src: r.purl, alt: '' }), h('span', { class: 'v-play' }, icon('play', 28))); }
+      } catch (e) { /* the placeholder stays */ }
+    }
+    if (r.active) mountVideo(r);
+    return;
+  }
+  let blob = null;
+  try { blob = await dbGet('blobs', r.id); } catch (e) { /* handled below */ }
+  if (r.dead) return;
+  if (!blob) { r.el.replaceChildren(h('p', { class: 'v-note' }, "This file can't be read from storage.")); return; }
+  r.blob = blob; r.url = URL.createObjectURL(blob);
+  const img = h('img', { src: r.url, alt: it.name, draggable: 'false' });
+  img.addEventListener('error', () => cantShow(r), { once: true });
+  r.el.replaceChildren(img);
 }
-async function showViewer() {
+async function mountVideo(r) {
+  if (r.vid || r.dead) return;
+  if (!r.blob) { try { r.blob = await dbGet('blobs', r.id); } catch (e) { /* handled below */ } }
+  if (r.dead || !r.active || r.vid) return;
+  if (!r.blob) { r.el.replaceChildren(h('p', { class: 'v-note' }, "This file can't be read from storage.")); return; }
+  r.url = URL.createObjectURL(r.blob);
+  r.vid = h('video', { src: r.url, controls: true, playsinline: true, loop: true, preload: 'metadata', poster: r.purl || null });
+  r.vid.addEventListener('error', () => cantShow(r), { once: true });
+  r.el.replaceChildren(r.vid);
+}
+function unmountVideo(r) {
+  if (!r.vid) return;
+  try { r.vid.pause(); } catch (e) { /* ignore */ }
+  r.vid.removeAttribute('src');
+  try { r.vid.load(); } catch (e) { /* ignore */ }
+  if (r.url) { URL.revokeObjectURL(r.url); r.url = null; }
+  r.vid = null; r.blob = null;
+  if (r.poster) r.el.replaceChildren(r.poster);
+}
+function disposeRec(r) {
+  r.dead = true; r.active = false;
+  try { if (r.vid) r.vid.pause(); } catch (e) { /* ignore */ }
+  if (r.url) URL.revokeObjectURL(r.url);
+  if (r.purl) URL.revokeObjectURL(r.purl);
+  r.el.remove();
+  vs.recs.delete(r.id);
+}
+
+/* Lay out previous / current / next and park the strip on the current slide. */
+function buildTrack() {
+  const list = S.viewList, i = list.indexOf(S.viewing);
+  const want = [list[i - 1], list[i], list[i + 1]].filter(Boolean);
+  vs.order = want;
+  for (const [id, r] of [...vs.recs]) if (!want.includes(id)) disposeRec(r);
+  const els = [];
+  for (const id of want) {
+    const r = recFor(id), isVideo = S.byId.get(id).kind === 'video';
+    if (id === S.viewing && !r.active) { r.active = true; if (isVideo) mountVideo(r); }
+    else if (id !== S.viewing && r.active) { r.active = false; if (isVideo) unmountVideo(r); }
+    els.push(r.el);
+  }
+  track.replaceChildren(...els);
+  alignTrack();
+}
+function alignTrack() { track.scrollLeft = Math.max(0, vs.order.indexOf(S.viewing)) * track.clientWidth; }
+
+/* Once the strip stops moving, whichever slide it rests on becomes the current file. */
+function settleViewer() {
+  const w = track.clientWidth;
+  if (!w || $('viewer').hidden) return;
+  const id = vs.order[Math.round(track.scrollLeft / w)];
+  if (id && id !== S.viewing) { S.viewing = id; syncHeader(); buildTrack(); }
+}
+track.addEventListener('scroll', () => { clearTimeout(vs.timer); vs.timer = setTimeout(settleViewer, 100); }, { passive: true });
+window.addEventListener('resize', () => { if (S.viewing) alignTrack(); });
+
+function syncHeader() {
   const it = S.byId.get(S.viewing);
-  if (!it) { closeViewer(); return; }
+  if (!it) return;
   if (viewerEd) viewerEd.commit();
-  S.viewList = S.viewList.filter(i => S.byId.has(i));
-  const idx = S.viewList.indexOf(it.id), my = ++vToken, id = it.id;
-  dropViewerMedia();
-  $('vMedia').replaceChildren(h('p', null, 'Loading…'));
+  const idx = S.viewList.indexOf(it.id), id = it.id;
   $('vName').textContent = it.name;
   $('vPos').textContent = (idx + 1) + ' / ' + S.viewList.length;
   $('vPrev').disabled = idx <= 0;
@@ -522,36 +600,43 @@ async function showViewer() {
     onChange: tags => { setTags(id, tags).catch(() => { const cur = S.byId.get(id); if (cur && viewerEd && S.viewing === id) viewerEd.setTags(cur.tags); }); },
   });
   $('vTags').replaceChildren(viewerEd.el);
-  let blob = null;
-  try { blob = await dbGet('blobs', id); } catch (e) { /* handled below */ }
-  if (my !== vToken) return;
-  if (!blob) { $('vMedia').replaceChildren(h('p', null, "This file can't be read from storage.")); return; }
-  vBlob = blob; vUrl = URL.createObjectURL(blob);
-  const m = it.kind === 'video'
-    ? h('video', { src: vUrl, controls: true, playsinline: true, loop: true, preload: 'metadata' })
-    : h('img', { src: vUrl, alt: it.name, draggable: 'false' });
-  m.addEventListener('error', () => { if (my === vToken) $('vMedia').replaceChildren(h('p', null, "This phone can't show this file, but it is saved. Use Share to export it.")); }, { once: true });
-  $('vMedia').replaceChildren(m);
+}
+function openViewer(id) {
+  S.viewList = visible().map(i => i.id);
+  S.viewing = id;
+  viewerLast = document.activeElement;
+  $('viewer').hidden = false;
+  document.body.classList.add('noscroll');
+  showViewer();
+  $('vClose').focus();
+}
+function showViewer() {
+  if (!S.byId.get(S.viewing)) { closeViewer(); return; }
+  S.viewList = S.viewList.filter(i => S.byId.has(i));
+  syncHeader();
+  buildTrack();
 }
 function closeViewer() {
   if (viewerEd) viewerEd.commit();
-  viewerEd = null; S.viewing = null; vToken++;
+  viewerEd = null; S.viewing = null;
+  clearTimeout(vs.timer);
+  for (const r of [...vs.recs.values()]) disposeRec(r);
+  vs.order = [];
+  track.replaceChildren();
   $('viewer').hidden = true;
-  dropViewerMedia();
   document.body.classList.remove('noscroll');
   if (viewerLast && viewerLast.focus && document.contains(viewerLast)) viewerLast.focus();
 }
 function navigate(dir) {
-  const i = S.viewList.indexOf(S.viewing) + dir;
-  if (i < 0 || i >= S.viewList.length) return;
-  S.viewing = S.viewList[i];
-  showViewer();
+  const i = vs.order.indexOf(S.viewing) + dir;
+  if (i < 0 || i >= vs.order.length) return;
+  track.scrollTo({ left: i * track.clientWidth, behavior: reduceMotion() ? 'auto' : 'smooth' });
 }
 
 /* ---------- rendering ---------- */
 function render() {
   const vis = S.mode === 'ready' ? visible() : [];
-  renderStatus(vis); renderChips(); renderGrid(vis); renderSelbar(); renderStore();
+  renderStatus(vis); renderChips(); renderGrid(vis); renderSelbar(); renderStore(); renderSuggest();
 }
 function renderStatus(vis) {
   const ready = S.mode === 'ready';
@@ -695,6 +780,43 @@ function togglePick(id) { if (S.picked.has(id)) S.picked.delete(id); else S.pick
 function clearFilters() { S.q = ''; $('q').value = ''; S.type = 'all'; S.tags.clear(); S.untagged = false; refilter(); }
 function pickFiles() { $('file').click(); }
 
+/* ---------- search: tag suggestions ---------- */
+const qInput = $('q');
+function suggestTags() {
+  const raw = qInput.value.toLowerCase();
+  const words = raw.split(/\s+/);
+  const token = (words[words.length - 1] || '').replace(/^#+/, '');
+  const whole = raw.trim().replace(/^#+/, '');
+  let list = [...tagCounts()].filter(([t]) => !S.tags.has(t));
+  if (token) list = list.filter(([t]) => t.includes(token) || (whole && t.includes(whole)));
+  list.sort((a, b) => (Number(b[0].startsWith(token)) - Number(a[0].startsWith(token))) || byCount(a, b));
+  return { list: list.slice(0, 8), token };
+}
+function renderSuggest() {
+  const box = $('suggest');
+  if (document.activeElement !== qInput || S.mode !== 'ready') { box.hidden = true; return; }
+  const { list, token } = suggestTags();
+  if (!list.length) { box.hidden = true; return; }
+  box.replaceChildren(
+    h('div', { class: 'lab' }, token ? 'Tags' : 'Popular tags'),
+    ...list.map(([t, n]) => h('button', { class: 'tag sug', type: 'button', onpointerdown: e => e.preventDefault(), onmousedown: e => e.preventDefault(), onclick: () => pickSuggestion(t) }, t, h('b', null, n))));
+  box.hidden = false;
+}
+function pickSuggestion(t) {
+  const raw = qInput.value;
+  const whole = raw.trim().toLowerCase().replace(/^#+/, '');
+  const words = raw.split(/\s+/);
+  words.pop(); // the word being typed is replaced by the tag filter
+  qInput.value = whole && t.includes(whole) ? '' : words.join(' ') + (words.length ? ' ' : '');
+  S.q = qInput.value;
+  S.tags.add(t);
+  refilter();
+  $('chips').scrollLeft = 0;
+  qInput.focus();
+}
+qInput.addEventListener('focus', renderSuggest);
+qInput.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== qInput) $('suggest').hidden = true; }, 200));
+
 $('q').addEventListener('input', e => { S.q = e.target.value; refilter(); });
 $('q').addEventListener('keydown', e => { if (e.key === 'Escape') { S.q = ''; e.target.value = ''; refilter(); } if (e.key === 'Enter') e.target.blur(); });
 $('clearQ').addEventListener('click', () => { S.q = ''; $('q').value = ''; refilter(); $('q').focus(); });
@@ -740,20 +862,10 @@ $('vPrev').addEventListener('click', () => navigate(-1));
 $('vNext').addEventListener('click', () => navigate(1));
 $('vDel').addEventListener('click', () => { if (S.viewing) confirmDelete([S.viewing]); });
 $('vShare').addEventListener('click', () => {
-  const it = S.byId.get(S.viewing);
+  const it = S.byId.get(S.viewing), r = vs.recs.get(S.viewing);
   if (!it) return;
-  if (vBlob) shareFiles([new File([vBlob], fileNameFor(it), { type: it.mime || vBlob.type })]); else shareItems([it.id]);
+  if (r && r.blob) shareFiles([new File([r.blob], fileNameFor(it), { type: it.mime || r.blob.type })]); else shareItems([it.id]);
 });
-let tx = 0, ty = 0, touching = false;
-const stage = $('vStage');
-stage.addEventListener('touchstart', e => { if (e.touches.length === 1) { tx = e.touches[0].clientX; ty = e.touches[0].clientY; touching = true; } else touching = false; }, { passive: true });
-stage.addEventListener('touchend', e => {
-  if (!touching) return;
-  touching = false;
-  if (e.target.closest && e.target.closest('video')) return;
-  const t = e.changedTouches[0], dx = t.clientX - tx, dy = t.clientY - ty;
-  if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.6) navigate(dx < 0 ? 1 : -1);
-}, { passive: true });
 
 document.addEventListener('keydown', e => {
   const typing = /^(INPUT|TEXTAREA)$/.test((e.target || {}).tagName || '');
