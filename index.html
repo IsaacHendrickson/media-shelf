@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Media Shelf</title>
+<meta name="description" content="A private photo, GIF and video library with tags. Everything stays on this device.">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Shelf">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#edeff2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e1013" media="(prefers-color-scheme: dark)">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div id="app">
+  <header class="rail">
+    <div class="top">
+      <h1 class="mark">SHELF</h1>
+      <span class="count" id="count"></span>
+      <button class="icon-btn ring" id="infoBtn" type="button" aria-label="Library info and settings">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 11v6"/><circle cx="12" cy="7.2" r=".6" fill="currentColor"/></svg>
+      </button>
+      <button class="pill" id="selectBtn" type="button" hidden>Select</button>
+    </div>
+    <div class="find">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+      <input id="q" type="search" placeholder="Search tags or names" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search" aria-label="Search tags or names">
+      <span class="hits" id="hits"></span>
+      <button class="icon-btn small" id="clearQ" type="button" aria-label="Clear search" hidden>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="chips" id="chips" role="group" aria-label="Filters"></div>
+  </header>
+
+  <main>
+    <div class="note" id="note" role="status" hidden></div>
+    <div class="grid" id="grid"></div>
+    <div class="more" id="more" hidden></div>
+    <div class="empty" id="empty" hidden></div>
+    <footer class="store" id="store" hidden></footer>
+  </main>
+
+  <button class="fab" id="fab" type="button" hidden>
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>ADD
+  </button>
+  <input id="file" type="file" accept="image/*,video/*" multiple hidden>
+  <div class="selbar" id="selbar" hidden>
+    <span class="selcount" id="selCount"></span>
+    <button class="btn" id="selAll" type="button">All</button>
+    <button class="btn" id="selShare" type="button" disabled>Share</button>
+    <button class="btn" id="selTag" type="button" disabled>Tag</button>
+    <button class="btn danger" id="selDel" type="button" disabled>Delete</button>
+  </div>
+</div>
+
+<div class="viewer" id="viewer" role="dialog" aria-modal="true" aria-label="Viewer" hidden>
+  <div class="v-top">
+    <button class="icon-btn" id="vClose" type="button" aria-label="Close viewer"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <span class="v-name" id="vName"></span>
+    <span class="v-pos" id="vPos"></span>
+    <button class="icon-btn" id="vShare" type="button" aria-label="Share or save this file"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V4M8 8l4-4 4 4M5 13v6h14v-6"/></svg></button>
+    <button class="icon-btn" id="vDel" type="button" aria-label="Delete this file"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12h10l1-12M9 7V4h6v3"/></svg></button>
+  </div>
+  <div class="v-stage" id="vStage">
+    <div class="v-media" id="vMedia"></div>
+    <button class="v-nav prev" id="vPrev" type="button" aria-label="Previous"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <button class="v-nav next" id="vNext" type="button" aria-label="Next"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button>
+  </div>
+  <div class="v-panel">
+    <p class="v-meta" id="vMeta"></p>
+    <div class="lab">Tags</div>
+    <div id="vTags"></div>
+  </div>
+</div>
+
+<div class="scrim" id="scrim" hidden><div class="sheet" id="sheet" role="dialog" aria-modal="true"></div></div>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>

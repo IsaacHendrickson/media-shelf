@@ -1,0 +1,779 @@
+/* Media Shelf. Everything lives in this phone's own database (IndexedDB):
+   the files, their thumbnails and their tags. Nothing is uploaded anywhere. */
+(() => {
+'use strict';
+
+const PAGE = 300; // tiles drawn per step; more are drawn as you scroll
+const KIND = { image: 'Photo', gif: 'GIF', video: 'Video' };
+const EXT_MIME = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', jpe: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp',
+  heic: 'image/heic', heif: 'image/heif', avif: 'image/avif', bmp: 'image/bmp', tif: 'image/tiff', tiff: 'image/tiff',
+  mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', mkv: 'video/x-matroska', avi: 'video/x-msvideo', '3gp': 'video/3gpp',
+};
+const MIME_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp', 'image/heic': 'heic', 'video/mp4': 'mp4', 'video/quicktime': 'mov', 'video/webm': 'webm' };
+
+/* ---------- tiny helpers ---------- */
+const $ = id => document.getElementById(id);
+function h(tag, attrs, ...kids) {
+  const n = document.createElement(tag);
+  if (attrs) for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k === 'class') n.className = v;
+    else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
+    else n.setAttribute(k, v === true ? '' : v);
+  }
+  for (const k of kids.flat()) if (k != null && k !== false) n.append(k.nodeType ? k : document.createTextNode(String(k)));
+  return n;
+}
+const ICONS = {
+  close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  play: '<path d="M8 5v14l11-7z"/>',
+};
+function icon(name, size = 20) {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  s.setAttribute('viewBox', '0 0 24 24');
+  s.setAttribute('width', size); s.setAttribute('height', size);
+  s.setAttribute('fill', name === 'play' ? 'currentColor' : 'none');
+  s.setAttribute('stroke', 'currentColor'); s.setAttribute('stroke-width', '2.2');
+  s.setAttribute('stroke-linecap', 'round'); s.setAttribute('stroke-linejoin', 'round');
+  s.setAttribute('aria-hidden', 'true');
+  s.innerHTML = ICONS[name];
+  return s;
+}
+const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
+const fmtSize = b => b >= 1073741824 ? (b / 1073741824).toFixed(1) + ' GB' : b >= 1048576 ? (b / 1048576).toFixed(b >= 10485760 ? 0 : 1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB';
+const fmtDur = s => { s = Math.round(s || 0); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+const fmtDate = ms => ms ? new Date(ms).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : '';
+const normTag = s => String(s).replace(/,/g, ' ').replace(/^\s*#+/, '').replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 32);
+const newId = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
+const pref = {
+  get(k, d) { try { const v = localStorage.getItem('shelf.' + k); return v == null ? d : v; } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('shelf.' + k, v); } catch (e) { /* preferences are optional */ } },
+};
+
+let toastTimer = 0;
+function toast(msg) {
+  const t = $('toast');
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 4200);
+}
+
+/* ---------- state ---------- */
+const S = { mode: 'connecting', items: [], byId: new Map(), q: '', type: 'all', tags: new Set(), untagged: false, select: false, picked: new Set(), viewing: null, viewList: [], usage: null, sort: 'added', limit: PAGE };
+let DB = null, viewerEd = null, viewerLast = null, sheetLast = null, sheetLocked = false;
+const tiles = new Map();
+
+const CMP = {
+  added: (a, b) => b.added - a.added,
+  taken: (a, b) => (b.taken || b.added) - (a.taken || a.added),
+  name: (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }),
+};
+function resort() { S.items.sort(CMP[S.sort]); S.byId = new Map(S.items.map(i => [i.id, i])); }
+
+function tagCounts() {
+  const m = new Map();
+  for (const it of S.items) for (const t of it.tags) m.set(t, (m.get(t) || 0) + 1);
+  return m;
+}
+const byCount = (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]);
+
+function visible() {
+  const words = S.q.toLowerCase().split(/\s+/).filter(Boolean);
+  return S.items.filter(it => {
+    if (S.type !== 'all' && it.kind !== S.type) return false;
+    if (S.untagged && it.tags.length) return false;
+    for (const t of S.tags) if (!it.tags.includes(t)) return false;
+    const name = it.name.toLowerCase();
+    for (const w of words) {
+      if (w.startsWith('#')) {
+        const k = w.slice(1);
+        if (k && !it.tags.some(t => t.includes(k))) return false;
+      } else if (!name.includes(w) && !it.tags.some(t => t.includes(w))) return false;
+    }
+    return true;
+  });
+}
+
+/* ---------- on-device database ---------- */
+function openDB() {
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) { reject(new Error('no indexedDB')); return; }
+    const r = indexedDB.open('shelf', 1);
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      d.createObjectStore('items', { keyPath: 'id' }); // small records: name, tags, size, dates
+      d.createObjectStore('blobs');                    // the original files
+      d.createObjectStore('thumbs');                   // small previews for the grid
+    };
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+    r.onblocked = () => reject(new Error('blocked'));
+  });
+}
+const req = r => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+const dbGet = (store, key) => req(DB.transaction(store).objectStore(store).get(key));
+const dbAll = store => req(DB.transaction(store).objectStore(store).getAll());
+function txDone(t, fn) {
+  return new Promise((resolve, reject) => {
+    t.oncomplete = () => resolve();
+    t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error || new Error('aborted'));
+    fn(t);
+  });
+}
+const plain = it => ({ ...it, tags: it.tags.slice() });
+const putItems = items => txDone(DB.transaction('items', 'readwrite'), t => { const s = t.objectStore('items'); for (const it of items) s.put(plain(it)); });
+
+function normalize(x) {
+  return {
+    id: x.id, kind: x.kind || 'image', mime: x.mime || '', name: String(x.name || 'untitled'), size: x.size || 0,
+    w: x.w || 0, h: x.h || 0, dur: x.dur || 0, tags: Array.isArray(x.tags) ? x.tags.map(String) : [],
+    added: x.added || 0, taken: x.taken || 0, thumb: !!x.thumb,
+  };
+}
+
+async function setTags(id, tags) {
+  const it = S.byId.get(id);
+  if (!it) return;
+  const prev = it.tags;
+  it.tags = tags.slice();
+  render();
+  try { await putItems([it]); }
+  catch (e) { it.tags = prev; render(); toast("Couldn't save tags on this phone."); throw e; }
+}
+
+async function removeItems(ids) {
+  for (let i = 0; i < ids.length; i += 40) {
+    const part = ids.slice(i, i + 40);
+    await txDone(DB.transaction(['items', 'blobs', 'thumbs'], 'readwrite'), t => {
+      for (const id of part) { t.objectStore('items').delete(id); t.objectStore('blobs').delete(id); t.objectStore('thumbs').delete(id); }
+    });
+    const gone = new Set(part);
+    S.items = S.items.filter(it => !gone.has(it.id));
+  }
+  resort();
+  settle();
+}
+
+/* Re-check selection, filters and the open viewer after the library changed. */
+function settle() {
+  const counts = tagCounts();
+  for (const t of [...S.tags]) if (!counts.has(t)) S.tags.delete(t);
+  for (const id of [...S.picked]) if (!S.byId.has(id)) S.picked.delete(id);
+  for (const [id, t] of tiles) if (!S.byId.has(id)) { io.unobserve(t); thumbOut(t); tiles.delete(id); }
+  render();
+  if (S.viewing && !S.byId.has(S.viewing)) {
+    const i = S.viewList.indexOf(S.viewing);
+    const next = S.viewList.slice(i + 1).find(id => S.byId.has(id)) || S.viewList.slice(0, Math.max(i, 0)).reverse().find(id => S.byId.has(id));
+    if (next) { S.viewing = next; showViewer(); } else closeViewer();
+  }
+}
+
+async function init() {
+  S.sort = ['added', 'taken', 'name'].includes(pref.get('sort', 'added')) ? pref.get('sort', 'added') : 'added';
+  try {
+    DB = await openDB();
+    S.items = (await dbAll('items')).map(normalize);
+    resort();
+    S.mode = 'ready';
+  } catch (e) { S.mode = 'unavailable'; }
+  render();
+  installNote();
+  refreshUsage();
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('./sw.js').catch(() => { /* works without offline support too */ });
+}
+
+const libBytes = () => S.items.reduce((a, i) => a + (i.size || 0), 0);
+async function refreshUsage() {
+  try {
+    if (!navigator.storage || !navigator.storage.estimate) return;
+    const e = await navigator.storage.estimate();
+    S.usage = { bytes: e.usage || 0, quota: e.quota || 0 };
+    renderStore();
+  } catch (e) { /* the meter is optional */ }
+}
+function askPersist() { try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) { /* optional */ } }
+
+/* ---------- adding files ---------- */
+function classify(file) {
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  let mime = file.type || EXT_MIME[ext] || '';
+  if (!/^(image|video)\//.test(mime)) mime = EXT_MIME[ext] || '';
+  if (!mime) return { problem: 'not a photo or video' };
+  if (!file.size) return { problem: 'empty file' };
+  return { kind: mime === 'image/gif' ? 'gif' : mime.startsWith('video/') ? 'video' : 'image', mime };
+}
+
+function drawThumb(src, w, h) {
+  return new Promise((resolve, reject) => {
+    const s = Math.min(1, 360 / Math.max(w, h));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(w * s)); c.height = Math.max(1, Math.round(h * s));
+    const g = c.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(src, 0, 0, c.width, c.height);
+    c.toBlob(b => b ? resolve(b) : reject(new Error('thumb')), 'image/jpeg', 0.76);
+  });
+}
+async function imageThumb(file) {
+  let src, w, h, done = () => {};
+  try {
+    const bmp = await createImageBitmap(file);
+    src = bmp; w = bmp.width; h = bmp.height; done = () => { if (bmp.close) bmp.close(); };
+  } catch (e) {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    src = img; w = img.naturalWidth; h = img.naturalHeight; done = () => URL.revokeObjectURL(url);
+  }
+  try { return { blob: await drawThumb(src, w, h), w, h, dur: 0 }; } finally { done(); }
+}
+function videoThumb(file) {
+  return new Promise(resolve => {
+    const url = URL.createObjectURL(file);
+    const v = document.createElement('video');
+    const out = { blob: null, w: 0, h: 0, dur: 0 };
+    let finished = false;
+    const finish = () => { if (finished) return; finished = true; clearTimeout(timer); URL.revokeObjectURL(url); v.removeAttribute('src'); try { v.load(); } catch (e) { /* ignore */ } resolve(out); };
+    const timer = setTimeout(finish, 12000);
+    v.muted = true; v.playsInline = true; v.preload = 'auto';
+    v.addEventListener('error', finish);
+    v.addEventListener('loadeddata', () => {
+      out.w = v.videoWidth; out.h = v.videoHeight; out.dur = isFinite(v.duration) ? v.duration : 0;
+      try { v.currentTime = Math.min(0.5, (out.dur || 1) / 4); } catch (e) { finish(); }
+    }, { once: true });
+    v.addEventListener('seeked', async () => {
+      try { out.blob = await drawThumb(v, v.videoWidth, v.videoHeight); } catch (e) { /* keep going without a preview */ }
+      finish();
+    }, { once: true });
+    v.src = url;
+  });
+}
+
+async function addFile(file, tags, stamp) {
+  const c = classify(file);
+  if (!c.kind) throw Object.assign(new Error('format'), { code: 'format' });
+  let t = { blob: null, w: 0, h: 0, dur: 0 };
+  try { t = c.kind === 'video' ? await videoThumb(file) : await imageThumb(file); } catch (e) { /* no preview; the grid shows a placeholder */ }
+  const id = newId();
+  const blob = file.type === c.mime ? file : file.slice(0, file.size, c.mime);
+  const item = { id, kind: c.kind, mime: c.mime, name: (file.name || 'untitled').slice(0, 160), size: file.size, w: t.w, h: t.h, dur: t.dur || 0, tags: tags.slice(), added: stamp, taken: file.lastModified || stamp, thumb: !!t.blob };
+  await txDone(DB.transaction(['items', 'blobs', 'thumbs'], 'readwrite'), tr => {
+    tr.objectStore('blobs').put(blob, id);
+    if (t.blob) tr.objectStore('thumbs').put(t.blob, id);
+    tr.objectStore('items').put(item);
+  });
+  S.items.push(item);
+}
+
+function explain(e) {
+  if (e && e.code === 'format') return "isn't a photo or video.";
+  if (e && e.name === 'QuotaExceededError') return "didn't fit. This phone has no more space available for the app.";
+  return "couldn't be saved. Try again.";
+}
+
+/* ---------- tag editor (viewer and sheets) ---------- */
+function TagEditor({ tags = [], onChange = () => {}, placeholder = 'Add a tag', commitOnBlur = false }) {
+  let list = tags.slice();
+  const chips = h('div', { class: 'ed-chips' });
+  const input = h('input', { class: 'ed-input', type: 'text', placeholder, enterkeyhint: 'done', autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', maxlength: '40', 'aria-label': 'Add a tag' });
+  const sugg = h('div', { class: 'ed-sugg', role: 'group', 'aria-label': 'Suggested tags' });
+  const addBtn = h('button', { class: 'ed-add', type: 'button', onclick: () => { commit(); input.focus(); } }, 'Add');
+  function paint() {
+    chips.replaceChildren(...list.map(t => h('span', { class: 'tag fixed' }, t,
+      h('button', { class: 'x', type: 'button', 'aria-label': 'Remove tag ' + t, onclick: () => { list = list.filter(x => x !== t); paint(); onChange(list.slice()); } }, icon('close', 12)))));
+    if (!list.length) chips.append(h('span', { class: 'hint' }, 'No tags yet'));
+    const q = normTag(input.value);
+    const opts = [...tagCounts()].filter(([t]) => !list.includes(t) && (!q || t.includes(q))).sort(byCount).slice(0, 10);
+    sugg.replaceChildren(...opts.map(([t]) => h('button', { class: 'tag sug', type: 'button', onpointerdown: e => e.preventDefault(), onclick: () => add(t) }, '+ ' + t)));
+  }
+  function add(raw) {
+    let changed = false;
+    for (const piece of String(raw).split(',')) {
+      const t = normTag(piece);
+      if (t && !list.includes(t)) { list.push(t); changed = true; }
+    }
+    input.value = '';
+    paint();
+    if (changed) onChange(list.slice());
+  }
+  function commit() { if (input.value.trim()) add(input.value); }
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ',') { e.preventDefault(); commit(); }
+    else if (e.key === 'Backspace' && !input.value && list.length) { list.pop(); paint(); onChange(list.slice()); }
+  });
+  input.addEventListener('input', () => { if (input.value.includes(',')) commit(); else paint(); });
+  if (commitOnBlur) input.addEventListener('blur', commit);
+  paint();
+  return {
+    el: h('div', { class: 'ed' }, chips, h('div', { class: 'ed-row' }, input, addBtn), sugg),
+    getTags: () => list.slice(),
+    setTags: t => { list = t.slice(); paint(); },
+    commit, focus: () => input.focus(),
+  };
+}
+
+/* ---------- sheets ---------- */
+function openSheet(title, body) {
+  const sc = $('scrim');
+  if (sc.hidden) sheetLast = document.activeElement;
+  $('sheet').replaceChildren(
+    h('div', { class: 'sheet-head' }, h('h2', null, title), h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: () => closeSheet() }, icon('close', 22))),
+    ...body);
+  sc.hidden = false;
+}
+function closeSheet(force) {
+  if (sheetLocked && !force) return;
+  sheetLocked = false;
+  $('scrim').hidden = true;
+  $('sheet').replaceChildren();
+  if (sheetLast && sheetLast.focus && document.contains(sheetLast)) sheetLast.focus();
+}
+$('scrim').addEventListener('click', e => { if (e.target === $('scrim')) closeSheet(); });
+
+function openImport(files) {
+  const rows = files.map(f => ({ f, c: classify(f) }));
+  const good = rows.filter(r => r.c.kind), bad = rows.filter(r => !r.c.kind);
+  if (!good.length) { toast("Those files aren't photos or videos."); return; }
+  const n = { image: 0, gif: 0, video: 0 };
+  for (const r of good) n[r.c.kind]++;
+  const parts = [n.image && plural(n.image, 'photo'), n.gif && plural(n.gif, 'GIF'), n.video && plural(n.video, 'video')].filter(Boolean);
+  const ed = TagEditor({ placeholder: 'Type a tag, press Enter' });
+  openSheet('Add to shelf', [
+    h('p', { class: 'lede' }, parts.join(' · ')),
+    bad.length ? h('p', { class: 'warn' }, `Skipping ${bad.length}: ` + bad.slice(0, 3).map(r => `${r.f.name} (${r.c.problem})`).join(', ') + (bad.length > 3 ? ' and more' : '')) : null,
+    h('div', { class: 'lab' }, 'Tags for all of them'),
+    ed.el,
+    h('div', { class: 'row' },
+      h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Cancel'),
+      h('button', { class: 'btn primary', type: 'button', onclick: () => { ed.commit(); runImport(good.map(r => r.f), bad, ed.getTags()); } }, 'Add ' + good.length)),
+  ]);
+}
+
+async function runImport(files, skipped, tags) {
+  sheetLocked = true;
+  const fill = h('i');
+  const line = h('p', { class: 'lede' });
+  const fails = h('ul', { class: 'fails' });
+  const done = h('button', { class: 'btn primary', type: 'button', hidden: true, onclick: () => closeSheet(true) }, 'Done');
+  for (const r of skipped) fails.append(h('li', null, h('b', null, r.f.name), ' was skipped: ' + r.c.problem + '.'));
+  openSheet('Adding files', [line, h('div', { class: 'prog' }, fill), fails, h('div', { class: 'row' }, done)]);
+  askPersist();
+  const base = Date.now();
+  let ok = 0;
+  for (let i = 0; i < files.length; i++) {
+    line.textContent = `Adding ${i + 1} of ${files.length}: ${files[i].name}`;
+    fill.style.width = Math.round(i / files.length * 100) + '%';
+    try { await addFile(files[i], tags, base + files.length - i); ok++; }
+    catch (e) {
+      fails.append(h('li', null, h('b', null, files[i].name), ' ' + explain(e)));
+      if (e && e.name === 'QuotaExceededError') break;
+    }
+    if (i % 8 === 7) await new Promise(r => setTimeout(r, 0));
+  }
+  fill.style.width = '100%';
+  line.textContent = ok === files.length ? `Added ${plural(ok, 'file')}.` : `Added ${ok} of ${files.length}.`;
+  done.hidden = false; sheetLocked = false;
+  resort(); settle(); refreshUsage();
+}
+
+function openBulkTag() {
+  const items = [...S.picked].map(id => S.byId.get(id)).filter(Boolean);
+  if (!items.length) return;
+  const ed = TagEditor({ placeholder: 'Tag to add to all' });
+  const have = new Map();
+  for (const it of items) for (const t of it.tags) have.set(t, (have.get(t) || 0) + 1);
+  const drop = new Set();
+  const go = h('button', { class: 'btn primary', type: 'button', onclick: apply }, 'Apply');
+  async function apply() {
+    ed.commit();
+    const add = ed.getTags();
+    if (!add.length && !drop.size) { closeSheet(); return; }
+    sheetLocked = true; go.disabled = true; go.textContent = 'Saving…';
+    const changed = [];
+    for (const it of items) {
+      const next = [...new Set([...it.tags.filter(t => !drop.has(t)), ...add])];
+      if (next.length === it.tags.length && next.every((t, i) => t === it.tags[i])) continue;
+      it.tags = next; changed.push(it);
+    }
+    try { await putItems(changed); toast(`Updated ${plural(changed.length, 'item')}.`); setSelect(false); }
+    catch (e) { toast("Couldn't save tags on this phone."); }
+    sheetLocked = false; closeSheet(true); settle();
+  }
+  openSheet(`Tag ${plural(items.length, 'item')}`, [
+    h('section', null, h('div', { class: 'lab' }, 'Add to all'), ed.el),
+    have.size ? h('section', null, h('div', { class: 'lab' }, 'Already on these, tap to remove'),
+      h('div', { class: 'ed-chips' }, [...have].sort(byCount).map(([t, c]) => h('button', {
+        class: 'tag', type: 'button', 'aria-pressed': 'false',
+        onclick: e => { const b = e.currentTarget; if (drop.has(t)) drop.delete(t); else drop.add(t); b.classList.toggle('strike', drop.has(t)); },
+      }, t, h('b', null, c))))) : null,
+    h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Cancel'), go),
+  ]);
+}
+
+function confirmDelete(ids) {
+  const items = ids.map(id => S.byId.get(id)).filter(Boolean);
+  if (!items.length) return;
+  const go = h('button', { class: 'btn danger', type: 'button', onclick: run }, 'Delete');
+  async function run() {
+    sheetLocked = true; go.disabled = true; go.textContent = 'Deleting…';
+    let failed = false;
+    try { await removeItems(items.map(i => i.id)); } catch (e) { failed = true; }
+    sheetLocked = false; closeSheet(true);
+    if (failed) { toast("Couldn't delete everything. Try again."); resort(); settle(); }
+    else if (S.select) setSelect(false);
+    refreshUsage();
+  }
+  openSheet(`Delete ${plural(items.length, 'file')}?`, [
+    h('p', { class: 'lede' }, 'They are removed from this phone for good. This cannot be undone.'),
+    h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Cancel'), go),
+  ]);
+}
+
+async function openInfo() {
+  let persisted = null;
+  try { if (navigator.storage && navigator.storage.persisted) persisted = await navigator.storage.persisted(); } catch (e) { /* unknown */ }
+  await refreshUsage();
+  const u = S.usage;
+  const meter = h('div', { class: 'meter' }, h('i'));
+  if (u && u.quota) meter.firstChild.style.width = Math.min(100, libBytes() / u.quota * 100) + '%';
+  const sorts = [['added', 'Newest added'], ['taken', 'Date taken'], ['name', 'Name']];
+  openSheet('Library', [
+    h('section', null,
+      h('div', { class: 'lab' }, 'On this phone'),
+      u ? [meter, h('p', { class: 'small' }, `${fmtSize(libBytes())} of files saved. The browser lets Shelf grow to about ${fmtSize(u.quota)}, depending on free space.`)] : h('p', { class: 'small' }, 'Storage figures are not available here.'),
+      h('p', { class: 'small' }, `${plural(S.items.length, 'item')} · ${plural(tagCounts().size, 'tag')}`)),
+    h('section', null,
+      h('div', { class: 'lab' }, 'Protection from automatic cleanup'),
+      h('p', { class: 'small' }, persisted === true
+        ? 'On. The phone will not clear this library to free up space.'
+        : persisted === false
+          ? 'Off. If the phone gets very low on space it may clear this app\'s data.'
+          : 'Not reported by this browser.'),
+      persisted === false ? h('button', { class: 'btn', type: 'button', onclick: async () => { try { await navigator.storage.persist(); } catch (e) { /* ignore */ } openInfo(); } }, 'Ask to protect') : null),
+    h('section', null,
+      h('div', { class: 'lab' }, 'Sort'),
+      h('div', { class: 'opts' }, sorts.map(([k, label]) => h('button', {
+        class: 'chip', type: 'button', 'aria-pressed': String(S.sort === k),
+        onclick: () => { S.sort = k; pref.set('sort', k); resort(); render(); openInfo(); },
+      }, label)))),
+    h('section', null,
+      h('p', { class: 'small' }, 'Nothing is uploaded. Files and tags stay on this phone. Deleting the app or clearing its data erases the library, so use Share to save copies of anything you cannot lose.')),
+    h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Close')),
+  ]);
+}
+
+/* ---------- share / export ---------- */
+function fileNameFor(it) {
+  if (/\.[A-Za-z0-9]{2,5}$/.test(it.name)) return it.name;
+  return it.name + '.' + (MIME_EXT[it.mime] || (it.kind === 'video' ? 'mp4' : 'jpg'));
+}
+async function shareFiles(files) {
+  if (!files.length) return;
+  try {
+    if (!navigator.share || !navigator.canShare || !navigator.canShare({ files })) { toast("Sharing files isn't available in this browser."); return; }
+    await navigator.share({ files });
+  } catch (e) { if (e && e.name !== 'AbortError') toast("Couldn't open the share sheet. Try fewer files."); }
+}
+async function shareItems(ids) {
+  const files = [];
+  for (const id of ids) {
+    const it = S.byId.get(id);
+    if (!it) continue;
+    try { const b = await dbGet('blobs', id); if (b) files.push(new File([b], fileNameFor(it), { type: it.mime || b.type })); } catch (e) { /* skip unreadable */ }
+  }
+  await shareFiles(files);
+}
+
+/* ---------- viewer ---------- */
+let vToken = 0, vUrl = null, vBlob = null;
+function dropViewerMedia() {
+  if (vUrl) { URL.revokeObjectURL(vUrl); vUrl = null; }
+  vBlob = null;
+  $('vMedia').replaceChildren();
+}
+function openViewer(id) {
+  S.viewList = visible().map(i => i.id);
+  S.viewing = id;
+  viewerLast = document.activeElement;
+  $('viewer').hidden = false;
+  document.body.classList.add('noscroll');
+  showViewer();
+  $('vClose').focus();
+}
+async function showViewer() {
+  const it = S.byId.get(S.viewing);
+  if (!it) { closeViewer(); return; }
+  if (viewerEd) viewerEd.commit();
+  S.viewList = S.viewList.filter(i => S.byId.has(i));
+  const idx = S.viewList.indexOf(it.id), my = ++vToken, id = it.id;
+  dropViewerMedia();
+  $('vMedia').replaceChildren(h('p', null, 'Loading…'));
+  $('vName').textContent = it.name;
+  $('vPos').textContent = (idx + 1) + ' / ' + S.viewList.length;
+  $('vPrev').disabled = idx <= 0;
+  $('vNext').disabled = idx >= S.viewList.length - 1;
+  $('vMeta').textContent = [KIND[it.kind], fmtSize(it.size), it.w ? it.w + '×' + it.h : '', it.kind === 'video' && it.dur ? fmtDur(it.dur) : '', fmtDate(it.taken || it.added)].filter(Boolean).join(' · ');
+  viewerEd = TagEditor({
+    tags: it.tags, commitOnBlur: true, placeholder: 'Add a tag',
+    onChange: tags => { setTags(id, tags).catch(() => { const cur = S.byId.get(id); if (cur && viewerEd && S.viewing === id) viewerEd.setTags(cur.tags); }); },
+  });
+  $('vTags').replaceChildren(viewerEd.el);
+  let blob = null;
+  try { blob = await dbGet('blobs', id); } catch (e) { /* handled below */ }
+  if (my !== vToken) return;
+  if (!blob) { $('vMedia').replaceChildren(h('p', null, "This file can't be read from storage.")); return; }
+  vBlob = blob; vUrl = URL.createObjectURL(blob);
+  const m = it.kind === 'video'
+    ? h('video', { src: vUrl, controls: true, playsinline: true, loop: true, preload: 'metadata' })
+    : h('img', { src: vUrl, alt: it.name, draggable: 'false' });
+  m.addEventListener('error', () => { if (my === vToken) $('vMedia').replaceChildren(h('p', null, "This phone can't show this file, but it is saved. Use Share to export it.")); }, { once: true });
+  $('vMedia').replaceChildren(m);
+}
+function closeViewer() {
+  if (viewerEd) viewerEd.commit();
+  viewerEd = null; S.viewing = null; vToken++;
+  $('viewer').hidden = true;
+  dropViewerMedia();
+  document.body.classList.remove('noscroll');
+  if (viewerLast && viewerLast.focus && document.contains(viewerLast)) viewerLast.focus();
+}
+function navigate(dir) {
+  const i = S.viewList.indexOf(S.viewing) + dir;
+  if (i < 0 || i >= S.viewList.length) return;
+  S.viewing = S.viewList[i];
+  showViewer();
+}
+
+/* ---------- rendering ---------- */
+function render() {
+  const vis = S.mode === 'ready' ? visible() : [];
+  renderStatus(vis); renderChips(); renderGrid(vis); renderSelbar(); renderStore();
+}
+function renderStatus(vis) {
+  const ready = S.mode === 'ready';
+  $('count').textContent = ready ? plural(S.items.length, 'item') : '';
+  const filtered = S.q.trim() || S.type !== 'all' || S.tags.size || S.untagged;
+  $('hits').textContent = ready && filtered ? vis.length + '/' + S.items.length : '';
+  $('clearQ').hidden = !S.q;
+  $('infoBtn').hidden = !ready;
+}
+function refilter() { S.limit = PAGE; render(); }
+function renderChips() {
+  const frag = document.createDocumentFragment();
+  for (const [k, label] of [['all', 'All'], ['image', 'Photos'], ['gif', 'GIFs'], ['video', 'Videos']]) {
+    frag.append(h('button', { class: 'chip', type: 'button', 'aria-pressed': String(S.type === k), onclick: () => { S.type = k; refilter(); } }, label));
+  }
+  if (S.mode === 'ready' && S.items.length) {
+    frag.append(h('span', { class: 'sep', 'aria-hidden': 'true' }));
+    let untagged = 0;
+    for (const it of S.items) if (!it.tags.length) untagged++;
+    if (untagged) frag.append(h('button', { class: 'tag', type: 'button', 'aria-pressed': String(S.untagged), onclick: () => { S.untagged = !S.untagged; refilter(); $('chips').scrollLeft = 0; } }, 'untagged', h('b', null, untagged)));
+    const ranked = [...tagCounts()].sort(byCount);
+    for (const [t, n] of [...ranked.filter(([t]) => S.tags.has(t)), ...ranked.filter(([t]) => !S.tags.has(t))]) {
+      frag.append(h('button', { class: 'tag', type: 'button', 'aria-pressed': String(S.tags.has(t)), onclick: () => { if (S.tags.has(t)) S.tags.delete(t); else S.tags.add(t); refilter(); $('chips').scrollLeft = 0; } }, t, h('b', null, n)));
+    }
+  }
+  $('chips').replaceChildren(frag);
+}
+
+/* Thumbnails are read from the database only while their tile is near the screen. */
+const io = new IntersectionObserver(entries => {
+  for (const e of entries) { if (e.isIntersecting) thumbIn(e.target); else thumbOut(e.target); }
+}, { rootMargin: '900px 0px' });
+async function thumbIn(tile) {
+  tile._on = true;
+  if (tile._url) return;
+  const it = S.byId.get(tile.dataset.id);
+  if (!it) return;
+  const store = it.thumb ? 'thumbs' : it.kind === 'video' ? null : 'blobs';
+  if (!store) return;
+  let blob = null;
+  try { blob = await dbGet(store, it.id); } catch (e) { return; }
+  if (!blob || !tile._on || tile._url) return;
+  tile._url = URL.createObjectURL(blob);
+  tile._img.src = tile._url;
+}
+function thumbOut(tile) {
+  tile._on = false;
+  if (!tile._url) return;
+  tile._img.removeAttribute('src');
+  URL.revokeObjectURL(tile._url);
+  tile._url = null;
+}
+function makeTile(it) {
+  const img = h('img', { alt: '', decoding: 'async', draggable: 'false' });
+  const tile = h('button', { class: 'tile', type: 'button', 'data-id': it.id, 'aria-label': KIND[it.kind] + ': ' + it.name },
+    it.thumb ? null : h('span', { class: 'ph' }, it.kind === 'video' ? 'VIDEO' : it.kind === 'gif' ? 'GIF' : 'IMAGE'),
+    img,
+    it.kind === 'gif' ? h('span', { class: 'badge' }, 'GIF') : null,
+    it.kind === 'video' ? h('span', { class: 'badge' }, icon('play', 10), it.dur ? fmtDur(it.dur) : 'VIDEO') : null,
+    h('span', { class: 'tick' }, icon('check', 14)));
+  tile._img = img; tile._url = null; tile._on = false;
+  img.addEventListener('error', () => tile.classList.add('broken'));
+  io.observe(tile);
+  return tile;
+}
+function renderGrid(vis) {
+  const shown = vis.slice(0, S.limit);
+  const frag = document.createDocumentFragment();
+  for (const it of shown) {
+    let t = tiles.get(it.id);
+    if (!t) { t = makeTile(it); tiles.set(it.id, t); }
+    const on = S.picked.has(it.id);
+    t.classList.toggle('sel', on);
+    if (S.select) t.setAttribute('aria-pressed', String(on)); else t.removeAttribute('aria-pressed');
+    frag.append(t);
+  }
+  $('grid').classList.toggle('selecting', S.select);
+  $('grid').replaceChildren(frag);
+  $('more').hidden = shown.length >= vis.length;
+  emptyState(S.mode === 'connecting' ? 'connecting' : S.mode === 'unavailable' ? 'unavailable' : !S.items.length ? 'blank' : !vis.length ? 'nomatch' : null);
+}
+new IntersectionObserver(es => {
+  if (es.some(e => e.isIntersecting)) { S.limit += PAGE; render(); }
+}, { rootMargin: '1400px 0px' }).observe($('more'));
+
+function emptyState(kind) {
+  const e = $('empty');
+  if (!kind) { e.hidden = true; e.replaceChildren(); return; }
+  const views = {
+    connecting: () => [h('h2', null, 'Opening your shelf')],
+    unavailable: () => [h('h2', null, "This browser can't keep files here"), h('p', null, 'Shelf stores everything in the phone\'s own database, which this browser has switched off. Private browsing does this. Open Shelf in a normal tab, or from the Home Screen.')],
+    blank: () => [
+      h('div', { class: 'eg' }, 'Tags look like this'),
+      h('div', { class: 'ghosts', 'aria-hidden': 'true' }, ['road-trip', 'receipts', 'cat', 'reference', 'funny'].map(t => h('span', { class: 'tag sug' }, t))),
+      h('h2', null, 'Nothing on the shelf yet'),
+      h('p', null, 'Add photos, GIFs and videos from your phone. Give them tags as you add them, then find them by tag whenever you like. Everything stays on this phone.'),
+      h('button', { class: 'btn primary', type: 'button', onclick: pickFiles }, 'Add files'),
+    ],
+    nomatch: () => [h('h2', null, 'No matches'), h('p', null, 'Nothing on the shelf fits these filters.'), h('button', { class: 'btn', type: 'button', onclick: clearFilters }, 'Clear filters')],
+  };
+  e.replaceChildren(...views[kind]());
+  e.hidden = false;
+}
+function renderSelbar() {
+  const ready = S.mode === 'ready';
+  $('selbar').hidden = !S.select;
+  $('fab').hidden = S.select || !ready;
+  $('selectBtn').hidden = !ready || !S.items.length;
+  $('selectBtn').textContent = S.select ? 'Done' : 'Select';
+  const n = S.picked.size;
+  $('selCount').textContent = n ? n + ' selected' : 'Tap to select';
+  for (const id of ['selShare', 'selTag', 'selDel']) $(id).disabled = !n;
+}
+function renderStore() {
+  const f = $('store');
+  const u = S.usage;
+  if (!u || S.mode !== 'ready' || !S.items.length) { f.hidden = true; return; }
+  const bar = h('div', { class: 'meter' }, h('i'));
+  bar.firstChild.style.width = (u.quota ? Math.min(100, libBytes() / u.quota * 100) : 1) + '%';
+  f.replaceChildren(bar, h('span', null, `On this phone: ${fmtSize(libBytes())} saved`));
+  f.hidden = false;
+}
+function renderSelection() {
+  for (const [id, t] of tiles) { const on = S.picked.has(id); t.classList.toggle('sel', on); t.setAttribute('aria-pressed', String(on)); }
+  renderSelbar();
+}
+function installNote() {
+  const standalone = navigator.standalone === true || (window.matchMedia && matchMedia('(display-mode: standalone)').matches);
+  const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (!ios || standalone || pref.get('installNote') === 'off') return;
+  const n = $('note');
+  n.replaceChildren(
+    h('span', null, 'Add Shelf to your Home Screen first: tap Share, then Add to Home Screen. Files added in this browser tab will not appear in the installed app.'),
+    h('button', { type: 'button', onclick: () => { pref.set('installNote', 'off'); n.hidden = true; } }, 'Got it'));
+  n.hidden = false;
+}
+
+/* ---------- actions ---------- */
+function setSelect(on) { S.select = on; if (!on) S.picked.clear(); render(); }
+function togglePick(id) { if (S.picked.has(id)) S.picked.delete(id); else S.picked.add(id); renderSelection(); }
+function clearFilters() { S.q = ''; $('q').value = ''; S.type = 'all'; S.tags.clear(); S.untagged = false; refilter(); }
+function pickFiles() { $('file').click(); }
+
+$('q').addEventListener('input', e => { S.q = e.target.value; refilter(); });
+$('q').addEventListener('keydown', e => { if (e.key === 'Escape') { S.q = ''; e.target.value = ''; refilter(); } if (e.key === 'Enter') e.target.blur(); });
+$('clearQ').addEventListener('click', () => { S.q = ''; $('q').value = ''; refilter(); $('q').focus(); });
+$('selectBtn').addEventListener('click', () => setSelect(!S.select));
+$('infoBtn').addEventListener('click', openInfo);
+$('selAll').addEventListener('click', () => {
+  const ids = visible().map(i => i.id);
+  if (ids.length && ids.every(id => S.picked.has(id))) S.picked.clear(); else ids.forEach(id => S.picked.add(id));
+  renderSelection();
+});
+$('selShare').addEventListener('click', () => shareItems([...S.picked]));
+$('selTag').addEventListener('click', openBulkTag);
+$('selDel').addEventListener('click', () => confirmDelete([...S.picked]));
+$('fab').addEventListener('click', pickFiles);
+$('file').addEventListener('change', e => {
+  const files = [...e.target.files];
+  e.target.value = '';
+  if (files.length) openImport(files);
+});
+
+/* grid: tap to open, long-press to start selecting */
+let lpTimer = 0, lpX = 0, lpY = 0, eatClick = false;
+const grid = $('grid');
+grid.addEventListener('pointerdown', e => {
+  const t = e.target.closest('.tile');
+  if (!t || S.select) return;
+  lpX = e.clientX; lpY = e.clientY;
+  lpTimer = setTimeout(() => { eatClick = true; setSelect(true); togglePick(t.dataset.id); }, 480);
+});
+grid.addEventListener('pointermove', e => { if (lpTimer && Math.hypot(e.clientX - lpX, e.clientY - lpY) > 10) { clearTimeout(lpTimer); lpTimer = 0; } });
+for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) grid.addEventListener(ev, () => { clearTimeout(lpTimer); lpTimer = 0; if (eatClick) setTimeout(() => { eatClick = false; }, 350); });
+grid.addEventListener('contextmenu', e => e.preventDefault());
+grid.addEventListener('click', e => {
+  const t = e.target.closest('.tile');
+  if (!t) return;
+  if (eatClick) { eatClick = false; return; }
+  if (S.select) togglePick(t.dataset.id); else openViewer(t.dataset.id);
+});
+
+/* viewer controls */
+$('vClose').addEventListener('click', closeViewer);
+$('vPrev').addEventListener('click', () => navigate(-1));
+$('vNext').addEventListener('click', () => navigate(1));
+$('vDel').addEventListener('click', () => { if (S.viewing) confirmDelete([S.viewing]); });
+$('vShare').addEventListener('click', () => {
+  const it = S.byId.get(S.viewing);
+  if (!it) return;
+  if (vBlob) shareFiles([new File([vBlob], fileNameFor(it), { type: it.mime || vBlob.type })]); else shareItems([it.id]);
+});
+let tx = 0, ty = 0, touching = false;
+const stage = $('vStage');
+stage.addEventListener('touchstart', e => { if (e.touches.length === 1) { tx = e.touches[0].clientX; ty = e.touches[0].clientY; touching = true; } else touching = false; }, { passive: true });
+stage.addEventListener('touchend', e => {
+  if (!touching) return;
+  touching = false;
+  if (e.target.closest && e.target.closest('video')) return;
+  const t = e.changedTouches[0], dx = t.clientX - tx, dy = t.clientY - ty;
+  if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.6) navigate(dx < 0 ? 1 : -1);
+}, { passive: true });
+
+document.addEventListener('keydown', e => {
+  const typing = /^(INPUT|TEXTAREA)$/.test((e.target || {}).tagName || '');
+  if (e.key === 'Escape') {
+    if (!$('scrim').hidden) closeSheet();
+    else if (!$('viewer').hidden) closeViewer();
+    else if (S.select) setSelect(false);
+  } else if (!typing && !$('viewer').hidden && $('scrim').hidden) {
+    if (e.key === 'ArrowLeft') navigate(-1);
+    if (e.key === 'ArrowRight') navigate(1);
+  }
+});
+
+/* keep sheets and the viewer panel above the on-screen keyboard */
+if (window.visualViewport) {
+  const vv = window.visualViewport;
+  const fit = () => document.documentElement.style.setProperty('--kb', Math.max(0, window.innerHeight - vv.height - vv.offsetTop) + 'px');
+  vv.addEventListener('resize', fit); vv.addEventListener('scroll', fit);
+}
+
+render();
+init();
+})();
