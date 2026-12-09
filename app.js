@@ -322,7 +322,7 @@ function openSheet(title, body) {
   if (sc.hidden) sheetLast = document.activeElement;
   $('sheet').replaceChildren(
     h('div', { class: 'sheet-head' }, h('h2', null, title), h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: () => closeSheet() }, icon('close', 22))),
-    ...body);
+    ...body.flat().filter(n => n != null && n !== false)); // a skipped part must not show up as the word "null"
   sc.hidden = false;
 }
 function closeSheet(force) {
@@ -455,6 +455,13 @@ async function openInfo() {
           : 'Not reported by this browser.'),
       persisted === false ? h('button', { class: 'btn', type: 'button', onclick: async () => { try { await navigator.storage.persist(); } catch (e) { /* ignore */ } openInfo(); } }, 'Ask to protect') : null),
     h('section', null,
+      h('div', { class: 'lab' }, 'Tag backup'),
+      h('p', { class: 'small' }, 'Save a small file with your file names and tags (no photos in it). If the phone ever clears this app, add your files again, then restore the tags from it. Save it to Files or email it to yourself.'),
+      h('p', { class: 'small' }, lastBackup() ? `Last saved ${fmtDate(lastBackup().at)}: ${plural(lastBackup().items, 'tagged item')}.` : 'Not saved yet.'),
+      h('div', { class: 'opts' },
+        h('button', { class: 'btn', type: 'button', onclick: saveTagBackup }, 'Save tag backup'),
+        h('button', { class: 'btn', type: 'button', onclick: () => $('tagfile').click() }, 'Restore tags'))),
+    h('section', null,
       h('div', { class: 'lab' }, 'Sort'),
       h('div', { class: 'opts' }, sorts.map(([k, label]) => h('button', {
         class: 'chip', type: 'button', 'aria-pressed': String(S.sort === k),
@@ -463,6 +470,105 @@ async function openInfo() {
     h('section', null,
       h('p', { class: 'small' }, 'Nothing is uploaded. Files and tags stay on this phone. Deleting the app or clearing its data erases the library, so use Share to save copies of anything you cannot lose.')),
     h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Close')),
+  ]);
+}
+
+/* ---------- tag backup: a small text file of file names and tags (no photos) ---------- */
+function lastBackup() {
+  try { const b = JSON.parse(pref.get('backup', 'null')); return b && b.at ? { at: Number(b.at), items: Number(b.items) || 0 } : null; } catch (e) { return null; }
+}
+function backupName() {
+  const d = new Date();
+  return 'shelf-tags-' + d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0') + '.json';
+}
+function backupText() {
+  const rows = S.items.filter(it => it.tags.length).map(it => JSON.stringify({ id: it.id, name: it.name, kind: it.kind, size: it.size, tags: it.tags }));
+  return { count: rows.length, text: '{\n"app": "media-shelf",\n"format": 1,\n"saved": ' + JSON.stringify(new Date().toISOString()) + ',\n"items": [\n' + rows.join(',\n') + '\n]\n}\n' };
+}
+/* Opens the share sheet (Save to Files, Mail, ...) where the browser allows it, otherwise downloads the file. */
+async function saveTextFile(name, text) {
+  if (navigator.share && navigator.canShare) {
+    for (const [fn, type] of [[name, 'application/json'], [name.replace(/\.json$/, '.txt'), 'text/plain']]) {
+      const f = new File([text], fn, { type });
+      let ok = false;
+      try { ok = navigator.canShare({ files: [f] }); } catch (e) { ok = false; }
+      if (!ok) continue;
+      try { await navigator.share({ files: [f] }); return 'shared'; }
+      catch (e) { if (e && e.name === 'AbortError') return 'cancelled'; /* otherwise try the next format */ }
+    }
+  }
+  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  const a = h('a', { href: url, download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  return 'downloaded';
+}
+async function saveTagBackup() {
+  const { count, text } = backupText();
+  if (!count) { toast('No tags to save yet.'); return; }
+  const how = await saveTextFile(backupName(), text);
+  if (how === 'cancelled') return;
+  pref.set('backup', JSON.stringify({ at: Date.now(), items: count }));
+  toast(how === 'downloaded' ? 'Tag backup downloaded.' : 'Tag backup shared.');
+  if (!$('scrim').hidden && !sheetLocked) openInfo();
+}
+
+function readBackup(data) {
+  if (!data || data.app !== 'media-shelf' || !Array.isArray(data.items)) return null;
+  const rows = [];
+  for (const x of data.items) {
+    if (!x || typeof x.name !== 'string' || !Array.isArray(x.tags)) continue;
+    const tags = [...new Set(x.tags.filter(t => typeof t === 'string').map(normTag).filter(Boolean))];
+    if (tags.length) rows.push({ id: typeof x.id === 'string' ? x.id : '', name: x.name, kind: x.kind, size: Number(x.size) || 0, tags });
+  }
+  return { saved: Date.parse(data.saved), rows };
+}
+const group = (list, key) => { const m = new Map(); for (const x of list) { const k = key(x); if (m.has(k)) m.get(k).push(x); else m.set(k, [x]); } return m; };
+/* Work out which backed-up tags belong on which files here. Tags are only ever added, never removed. */
+function planRestore(rows) {
+  const free = new Set(S.items.map(it => it.id)), pairs = [];
+  const take = (r, it) => { free.delete(it.id); pairs.push({ it, tags: r.tags }); };
+  const left = [];
+  for (const r of rows) { const it = r.id ? S.byId.get(r.id) : null; if (it && free.has(it.id)) take(r, it); else left.push(r); } // the same item
+  const sig = group(S.items.filter(it => free.has(it.id)), it => it.name + '\n' + it.size);
+  const left2 = [];
+  for (const r of left) { const it = (sig.get(r.name + '\n' + r.size) || []).find(x => free.has(x.id)); if (it) take(r, it); else left2.push(r); } // same name and size
+  const here = group(S.items.filter(it => free.has(it.id)), it => it.name), there = group(left2, r => r.name);
+  let missing = 0;
+  for (const r of left2) { // same name and kind, when it is the only one on both sides (the size can change if the phone re-encodes a file)
+    const a = here.get(r.name), b = there.get(r.name);
+    if (a && a.length === 1 && b.length === 1 && a[0].kind === r.kind && free.has(a[0].id)) take(r, a[0]); else missing++;
+  }
+  const updates = [];
+  for (const { it, tags } of pairs) if (tags.some(t => !it.tags.includes(t))) updates.push({ it, next: [...new Set([...it.tags, ...tags])] });
+  return { matched: pairs.length, updates, missing };
+}
+async function onBackupFile(file) {
+  if (!file) return;
+  let parsed = null;
+  try { if (file.size <= 20 * 1048576) parsed = readBackup(JSON.parse(await file.text())); } catch (e) { parsed = null; }
+  if (!parsed) { toast("That file isn't a Shelf tag backup."); return; }
+  if (!parsed.rows.length) { toast('That backup has no tags in it.'); return; }
+  const plan = planRestore(parsed.rows);
+  const go = h('button', { class: 'btn primary', type: 'button', onclick: apply }, 'Restore');
+  async function apply() {
+    sheetLocked = true; go.disabled = true; go.textContent = 'Saving…';
+    try {
+      await putItems(plan.updates.map(u => ({ ...u.it, tags: u.next })));
+      for (const u of plan.updates) u.it.tags = u.next;
+      toast(`Restored tags on ${plural(plan.updates.length, 'file')}.`);
+    } catch (e) { toast("Couldn't save tags on this phone."); }
+    sheetLocked = false; closeSheet(true); settle();
+  }
+  const when = isNaN(parsed.saved) ? '' : ' from ' + fmtDate(parsed.saved);
+  openSheet('Restore tags', [
+    h('p', { class: 'lede' }, `This backup${when} has tags for ${plural(parsed.rows.length, 'file')}.`),
+    h('p', { class: 'small' }, plan.updates.length
+      ? `${plural(plan.matched, 'file')} on this shelf match by name, and ${plural(plan.updates.length, 'file')} would get new tags. No tags are removed.`
+      : plan.matched ? 'Every matching file on this shelf already has these tags.' : 'None of these files are on this shelf yet.'),
+    plan.missing ? h('p', { class: 'small' }, `${plural(plan.missing, 'file')} in the backup ${plan.missing === 1 ? "isn't" : "aren't"} here. Add them with the same file names, then restore again.`) : null,
+    h('div', { class: 'row' },
+      plan.updates.length ? [h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Cancel'), go] : h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Close')),
   ]);
 }
 
@@ -831,6 +937,11 @@ $('selShare').addEventListener('click', () => shareItems([...S.picked]));
 $('selTag').addEventListener('click', openBulkTag);
 $('selDel').addEventListener('click', () => confirmDelete([...S.picked]));
 $('fab').addEventListener('click', pickFiles);
+$('tagfile').addEventListener('change', e => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  onBackupFile(f);
+});
 $('file').addEventListener('change', e => {
   const files = [...e.target.files];
   e.target.value = '';
