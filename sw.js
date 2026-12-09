@@ -1,6 +1,6 @@
 /* Offline support. Caches only the app's own files (never your media, which lives in
    the phone's database). Bump VERSION when you change any app file so phones refresh. */
-const VERSION = 'shelf-v5';
+const VERSION = 'shelf-v6';
 const SHELL = [
   './', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png',

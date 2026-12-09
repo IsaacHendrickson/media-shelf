@@ -34,6 +34,21 @@ The ALL / ANY / NOT button in the search box decides what tapping a tag does: re
 allow any one of the tapped tags, or leave out files that have it. A line under the tags
 spells out how the search was read.
 
+## Managing tags
+Library (the i button) → **Manage tags**, or press and hold a tag in the row under the search box.
+
+- **Rename**: changes the tag on every file. Renaming to a name that already exists merges the two.
+- **Delete**: takes the tag off every file (the files stay).
+- **Color**: pick one of ten, or any color with the rainbow circle.
+- **Star**: shows the tag's color in the corner of every file that has it. A file with several
+  starred tags shows up to three colors, stepping out from the corner.
+- **Favorite** (heart): lists the tag first in suggestions, in the tag row and in the tag editor.
+  A tag that is both starred and a favorite takes the corner.
+
+Tag colors, stars and hearts are stored in a `tags` table in the phone's database (database
+version 2; an older library upgrades in place without touching any files) and are included in
+the tag backup.
+
 ## Updating
 If you change any file, change `VERSION` in `sw.js` (for example `shelf-v2`) so phones
 fetch the new files.

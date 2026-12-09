@@ -29,12 +29,15 @@ const ICONS = {
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
   check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
   play: '<path d="M8 5v14l11-7z"/>',
+  star: '<path d="M12 3.4l2.6 5.5 6 .8-4.4 4.2 1.1 6-5.3-2.9-5.3 2.9 1.1-6L3.4 9.7l6-.8z"/>',
+  heart: '<path d="M12 20.3S4 15.6 3 10.4C2.4 7.3 4.4 5 7 5c2 0 3.8 1.2 5 3.1C13.2 6.2 15 5 17 5c2.6 0 4.6 2.3 4 5.4-1 5.2-9 9.9-9 9.9z"/>',
+  chev: '<path d="M9 5l7 7-7 7"/>',
 };
-function icon(name, size = 20) {
+function icon(name, size = 20, filled = false) {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   s.setAttribute('viewBox', '0 0 24 24');
   s.setAttribute('width', size); s.setAttribute('height', size);
-  s.setAttribute('fill', name === 'play' ? 'currentColor' : 'none');
+  s.setAttribute('fill', name === 'play' || filled ? 'currentColor' : 'none');
   s.setAttribute('stroke', 'currentColor'); s.setAttribute('stroke-width', '2.2');
   s.setAttribute('stroke-linecap', 'round'); s.setAttribute('stroke-linejoin', 'round');
   s.setAttribute('aria-hidden', 'true');
@@ -61,8 +64,8 @@ function toast(msg) {
 }
 
 /* ---------- state ---------- */
-const S = { mode: 'connecting', items: [], byId: new Map(), q: '', type: 'all', tags: new Set(), anyTags: new Set(), notTags: new Set(), tagMode: 'all', untagged: false, select: false, picked: new Set(), viewing: null, viewList: [], usage: null, sort: 'added', limit: PAGE };
-let DB = null, viewerEd = null, viewerLast = null, sheetLast = null, sheetLocked = false;
+const S = { mode: 'connecting', items: [], byId: new Map(), meta: new Map(), q: '', type: 'all', tags: new Set(), anyTags: new Set(), notTags: new Set(), tagMode: 'all', untagged: false, select: false, picked: new Set(), viewing: null, viewList: [], usage: null, sort: 'added', limit: PAGE };
+let DB = null, viewerEd = null, viewerLast = null, sheetLast = null, sheetLocked = false, sheetAt = 0;
 const tiles = new Map();
 
 const CMP = {
@@ -78,6 +81,28 @@ function tagCounts() {
   return m;
 }
 const byCount = (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]);
+
+/* ---------- tag settings: a color, a star (show the color in the corner of files), a favorite (listed first) ---------- */
+const PALETTE = ['#e5484d', '#f76808', '#f5c518', '#30a46c', '#12a594', '#3e63dd', '#8e4ec6', '#d6409f', '#8b8d98', '#7c5e3c'];
+const isHex = c => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
+function inkFor(hex) { // black or white text, whichever reads better on this color
+  const n = parseInt(hex.slice(1), 16), lin = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+  return 0.2126 * lin(n >> 16) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255) > 0.2 ? '#12151b' : '#ffffff';
+}
+function normMeta(x) {
+  const name = x && typeof x.name === 'string' ? normTag(x.name) : '';
+  if (!name) return null;
+  const color = isHex(x.color) ? x.color.toLowerCase() : '';
+  const m = { name, color, star: !!x.star && !!color, fav: !!x.fav };
+  return m.color || m.fav ? m : null;
+}
+const tagColor = t => (S.meta.get(t) || {}).color || '';
+const isStar = t => !!(S.meta.get(t) || {}).star;
+const isFav = t => !!(S.meta.get(t) || {}).fav;
+const colorClass = t => tagColor(t) ? ' has-color' : '';
+const colorStyle = t => { const c = tagColor(t); return c ? `--tc:${c};--tci:${inkFor(c)}` : null; };
+const byRank = (a, b) => (isFav(b[0]) - isFav(a[0])) || byCount(a, b); // favorites first, then the busiest tags
+const heart = t => isFav(t) ? h('span', { class: 'fav', 'aria-label': 'favorite' }, icon('heart', 11, true)) : null;
 
 /* ---------- the search box language ----------
    word        the name or a tag contains it        #word    a tag contains it (not the name)
@@ -131,16 +156,17 @@ function visible() {
 function openDB() {
   return new Promise((resolve, reject) => {
     if (!window.indexedDB) { reject(new Error('no indexedDB')); return; }
-    const r = indexedDB.open('shelf', 1);
-    r.onupgradeneeded = () => {
+    const r = indexedDB.open('shelf', 2);
+    r.onupgradeneeded = () => { // version 1 had the first three stores; version 2 adds the tag settings. Nothing existing is touched.
       const d = r.result;
-      d.createObjectStore('items', { keyPath: 'id' }); // small records: name, tags, size, dates
-      d.createObjectStore('blobs');                    // the original files
-      d.createObjectStore('thumbs');                   // small previews for the grid
+      if (!d.objectStoreNames.contains('items')) d.createObjectStore('items', { keyPath: 'id' }); // small records: name, tags, size, dates
+      if (!d.objectStoreNames.contains('blobs')) d.createObjectStore('blobs');                    // the original files
+      if (!d.objectStoreNames.contains('thumbs')) d.createObjectStore('thumbs');                  // small previews for the grid
+      if (!d.objectStoreNames.contains('tags')) d.createObjectStore('tags', { keyPath: 'name' }); // per-tag color, star, favorite
     };
-    r.onsuccess = () => resolve(r.result);
+    r.onsuccess = () => { r.result.onversionchange = () => r.result.close(); resolve(r.result); };
     r.onerror = () => reject(r.error);
-    r.onblocked = () => reject(new Error('blocked'));
+    r.onblocked = () => setTimeout(() => reject(new Error('blocked')), 10000); // an older copy of the app is still open; give it a moment to let go
   });
 }
 const req = r => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
@@ -156,6 +182,13 @@ function txDone(t, fn) {
 }
 const plain = it => ({ ...it, tags: it.tags.slice() });
 const putItems = items => txDone(DB.transaction('items', 'readwrite'), t => { const s = t.objectStore('items'); for (const it of items) s.put(plain(it)); });
+/* Files and tag settings change together (a rename touches both), so they are saved in one go or not at all. */
+const tagTx = (items, metaPut = [], metaDel = []) => txDone(DB.transaction(['items', 'tags'], 'readwrite'), t => {
+  const si = t.objectStore('items'), st = t.objectStore('tags');
+  for (const it of items) si.put(plain(it));
+  for (const m of metaPut) st.put(m);
+  for (const n of metaDel) st.delete(n);
+});
 
 function normalize(x) {
   return {
@@ -207,6 +240,7 @@ async function init() {
   try {
     DB = await openDB();
     S.items = (await dbAll('items')).map(normalize);
+    S.meta = new Map((await dbAll('tags')).map(normMeta).filter(Boolean).map(m => [m.name, m]));
     resort();
     S.mode = 'ready';
   } catch (e) { S.mode = 'unavailable'; }
@@ -314,12 +348,12 @@ function TagEditor({ tags = [], onChange = () => {}, placeholder = 'Add a tag', 
   const sugg = h('div', { class: 'ed-sugg', role: 'group', 'aria-label': 'Suggested tags' });
   const addBtn = h('button', { class: 'ed-add', type: 'button', onclick: () => { commit(); input.focus(); } }, 'Add');
   function paint() {
-    chips.replaceChildren(...list.map(t => h('span', { class: 'tag fixed' }, t,
+    chips.replaceChildren(...list.map(t => h('span', { class: 'tag fixed' + colorClass(t), style: colorStyle(t) }, t, heart(t),
       h('button', { class: 'x', type: 'button', 'aria-label': 'Remove tag ' + t, onclick: () => { list = list.filter(x => x !== t); paint(); onChange(list.slice()); } }, icon('close', 12)))));
     if (!list.length) chips.append(h('span', { class: 'hint' }, 'No tags yet'));
     const q = normTag(input.value);
-    const opts = [...tagCounts()].filter(([t]) => !list.includes(t) && (!q || t.includes(q))).sort(byCount).slice(0, 10);
-    sugg.replaceChildren(...opts.map(([t]) => h('button', { class: 'tag sug', type: 'button', onpointerdown: e => e.preventDefault(), onmousedown: e => e.preventDefault(), onclick: () => add(t) }, '+ ' + t)));
+    const opts = [...tagCounts()].filter(([t]) => !list.includes(t) && (!q || t.includes(q))).sort(byRank).slice(0, 10); // favorites first
+    sugg.replaceChildren(...opts.map(([t]) => h('button', { class: 'tag sug' + colorClass(t), style: colorStyle(t), type: 'button', onpointerdown: e => e.preventDefault(), onmousedown: e => e.preventDefault(), onclick: () => add(t) }, '+ ' + t, heart(t))));
   }
   function add(raw) {
     let changed = false;
@@ -350,7 +384,7 @@ function TagEditor({ tags = [], onChange = () => {}, placeholder = 'Add a tag', 
 /* ---------- sheets ---------- */
 function openSheet(title, body) {
   const sc = $('scrim');
-  if (sc.hidden) sheetLast = document.activeElement;
+  if (sc.hidden) { sheetLast = document.activeElement; sheetAt = Date.now(); }
   $('sheet').replaceChildren(
     h('div', { class: 'sheet-head' }, h('h2', null, title), h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: () => closeSheet() }, icon('close', 22))),
     ...body.flat().filter(n => n != null && n !== false)); // a skipped part must not show up as the word "null"
@@ -363,7 +397,8 @@ function closeSheet(force) {
   $('sheet').replaceChildren();
   if (sheetLast && sheetLast.focus && document.contains(sheetLast)) sheetLast.focus();
 }
-$('scrim').addEventListener('click', e => { if (e.target === $('scrim')) closeSheet(); });
+// a sheet that opens under a pressed finger (press and hold on a tag) must not be closed by that finger lifting
+$('scrim').addEventListener('click', e => { if (e.target === $('scrim') && Date.now() - sheetAt > 450) closeSheet(); });
 
 function openImport(files) {
   const rows = files.map(f => ({ f, c: classify(f) }));
@@ -437,10 +472,10 @@ function openBulkTag() {
   openSheet(`Tag ${plural(items.length, 'item')}`, [
     h('section', null, h('div', { class: 'lab' }, 'Add to all'), ed.el),
     have.size ? h('section', null, h('div', { class: 'lab' }, 'Already on these, tap to remove'),
-      h('div', { class: 'ed-chips' }, [...have].sort(byCount).map(([t, c]) => h('button', {
-        class: 'tag', type: 'button', 'aria-pressed': 'false',
+      h('div', { class: 'ed-chips' }, [...have].sort(byRank).map(([t, c]) => h('button', {
+        class: 'tag' + colorClass(t), style: colorStyle(t), type: 'button', 'aria-pressed': 'false',
         onclick: e => { const b = e.currentTarget; if (drop.has(t)) drop.delete(t); else drop.add(t); b.classList.toggle('strike', drop.has(t)); },
-      }, t, h('b', null, c))))) : null,
+      }, t, heart(t), h('b', null, c))))) : null,
     h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Cancel'), go),
   ]);
 }
@@ -461,6 +496,151 @@ function confirmDelete(ids) {
   openSheet(`Delete ${plural(items.length, 'file')}?`, [
     h('p', { class: 'lede' }, 'They are removed from this phone for good. This cannot be undone.'),
     h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Cancel'), go),
+  ]);
+}
+
+/* ---------- managing tags: rename, delete, color, star, favorite ---------- */
+async function saveMeta(tag, patch) {
+  const cur = S.meta.get(tag) || { name: tag, color: '', star: false, fav: false };
+  const next = { ...cur, ...patch, name: tag };
+  if (!next.color) next.star = false; // a star needs a color to show
+  const empty = !next.color && !next.fav;
+  try { await (empty ? tagTx([], [], [tag]) : tagTx([], [next], [])); }
+  catch (e) { toast("Couldn't save that on this phone."); return false; }
+  if (empty) S.meta.delete(tag); else S.meta.set(tag, next);
+  render();
+  return true;
+}
+function nextColor(tag) { // a color no other tag uses yet, so starred tags look different from each other
+  const used = new Set([...S.meta.values()].filter(m => m.name !== tag).map(m => m.color));
+  return PALETTE.find(c => !used.has(c)) || PALETTE[[...tag].reduce((a, ch) => a + ch.charCodeAt(0), 0) % PALETTE.length];
+}
+const toggleStar = tag => isStar(tag) ? saveMeta(tag, { star: false }) : saveMeta(tag, { star: true, color: tagColor(tag) || nextColor(tag) });
+const toggleFav = tag => saveMeta(tag, { fav: !isFav(tag) });
+
+/* Rename a tag on every file that has it. If the new name is already a tag, the two are merged. Returns the new name, or null. */
+async function renameTag(old, raw) {
+  const nn = normTag(raw);
+  if (!nn) { toast('Give the tag a name.'); return null; }
+  if (nn === old) return old;
+  const merging = tagCounts().has(nn), om = S.meta.get(old), tm = S.meta.get(nn);
+  const a = tm || {}, b = om || {}; // when two tags merge, the one already called the new name has the say, and gaps are filled from the other
+  const keep = merging
+    ? normMeta({ name: nn, color: a.color || b.color, star: a.star || b.star, fav: a.fav || b.fav })
+    : (om ? { ...om, name: nn } : tm); // the look the new name ends up with
+  const changed = S.items.filter(it => it.tags.includes(old)).map(it => ({ it, next: [...new Set(it.tags.map(t => t === old ? nn : t))] }));
+  try { await tagTx(changed.map(c => ({ ...c.it, tags: c.next })), keep ? [keep] : [], [old]); }
+  catch (e) { toast("Couldn't rename that on this phone."); return null; }
+  for (const c of changed) c.it.tags = c.next;
+  S.meta.delete(old); if (keep) S.meta.set(nn, keep);
+  for (const set of [S.tags, S.anyTags, S.notTags]) if (set.delete(old)) set.add(nn);
+  settle();
+  return nn;
+}
+/* Take a tag off every file. Returns how many files had it, or false if it could not be saved. */
+async function deleteTag(tag) {
+  const hit = S.items.filter(it => it.tags.includes(tag));
+  try { await tagTx(hit.map(it => ({ ...it, tags: it.tags.filter(t => t !== tag) })), [], [tag]); }
+  catch (e) { toast("Couldn't delete that on this phone."); return false; }
+  for (const it of hit) it.tags = it.tags.filter(t => t !== tag);
+  S.meta.delete(tag);
+  for (const set of [S.tags, S.anyTags, S.notTags]) set.delete(tag);
+  settle();
+  return hit.length;
+}
+
+function openTags(filter = '') {
+  const search = h('input', { class: 'ed-input', type: 'search', placeholder: 'Find a tag', value: filter, autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', 'aria-label': 'Find a tag' });
+  const list = h('div', { class: 'tlist' });
+  function paint() {
+    const q = normTag(search.value);
+    const rows = [...tagCounts()].filter(([t]) => !q || t.includes(q)).sort(byRank);
+    list.replaceChildren(...rows.map(([t, n]) => h('div', { class: 'trow' },
+      h('button', { class: 'tmain', type: 'button', onclick: () => openTagEditor(t, true) },
+        h('span', { class: 'tdot' + colorClass(t), style: colorStyle(t) }), h('span', { class: 'tname' }, t), h('span', { class: 'tcount' }, n), icon('chev', 16)),
+      h('button', { class: 'tbtn star', style: colorStyle(t), type: 'button', 'aria-pressed': String(isStar(t)), 'aria-label': (isStar(t) ? 'Unstar ' : 'Star ') + t, onclick: async () => { await toggleStar(t); paint(); } }, icon('star', 22, isStar(t))),
+      h('button', { class: 'tbtn heart', type: 'button', 'aria-pressed': String(isFav(t)), 'aria-label': (isFav(t) ? 'Unfavorite ' : 'Favorite ') + t, onclick: async () => { await toggleFav(t); paint(); } }, icon('heart', 22, isFav(t))))));
+    if (!rows.length) list.append(h('p', { class: 'small' }, q ? 'No tag matches that.' : 'No tags yet. Tags you add to files show up here.'));
+  }
+  search.addEventListener('input', paint);
+  openSheet('Tags', [
+    h('p', { class: 'lede' }, `${plural(tagCounts().size, 'tag')}. Tap a name to rename, recolor or delete it. The star puts its color in the corner of files, the heart lists it first.`),
+    tagCounts().size > 7 ? search : null,
+    list,
+    h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Done')),
+  ]);
+  paint();
+}
+
+function openTagEditor(tag, fromList) {
+  const n = tagCounts().get(tag) || 0;
+  const m = S.meta.get(tag) || { color: '', star: false, fav: false };
+  const input = h('input', { class: 'ed-input', type: 'text', value: tag, maxlength: '32', autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', enterkeyhint: 'done', 'aria-label': 'Tag name' });
+  const rename = h('button', { class: 'btn', type: 'button', onclick: doRename }, 'Rename');
+  const sync = () => { const v = normTag(input.value); rename.disabled = !v || v === tag; };
+  input.addEventListener('input', sync);
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); if (!rename.disabled) doRename(); } });
+  sync();
+  async function doRename() {
+    const nn = normTag(input.value);
+    if (!nn || nn === tag) return;
+    if (tagCounts().has(nn)) { confirmMerge(tag, nn, fromList); return; }
+    const done = await renameTag(tag, input.value);
+    if (done) { toast(`Renamed to “${done}”.`); openTagEditor(done, fromList); }
+  }
+  const pick = async c => { if (await saveMeta(tag, { color: c })) openTagEditor(tag, fromList); };
+  const custom = !!m.color && !PALETTE.includes(m.color);
+  const swatch = c => h('button', { class: 'swatch', type: 'button', style: `--c:${c};--ci:${inkFor(c)}`, 'aria-label': 'Color ' + c, 'aria-pressed': String(m.color === c), onclick: () => pick(c) }, icon('check', 16));
+  const colors = h('div', { class: 'swatches' },
+    h('button', { class: 'swatch none', type: 'button', 'aria-label': m.star ? 'No color (turn the star off first)' : 'No color', 'aria-pressed': String(!m.color), disabled: m.star, onclick: () => pick('') }, icon('check', 16)),
+    PALETTE.map(swatch),
+    h('label', { class: 'swatch custom' + (custom ? ' on' : ''), style: custom ? `--c:${m.color};--ci:${inkFor(m.color)}` : null },
+      h('input', { type: 'color', value: m.color || '#3e63dd', 'aria-label': 'Pick any color', onchange: e => pick(e.target.value.toLowerCase()) }), icon('check', 16)));
+  const toggle = (label, desc, on, fn) => h('div', { class: 'srow' },
+    h('div', null, h('b', null, label), h('p', { class: 'small' }, desc)),
+    h('button', { class: 'sw', type: 'button', role: 'switch', 'aria-checked': String(on), 'aria-label': label, onclick: async () => { await fn(); openTagEditor(tag, fromList); } }));
+  openSheet('Edit tag', [
+    h('div', { class: 'tprev' }, h('span', { class: 'tag' + colorClass(tag), style: colorStyle(tag) }, tag), h('span', { class: 'small' }, n ? `On ${plural(n, 'file')}` : 'Not on any file right now')),
+    h('section', null, h('div', { class: 'lab' }, 'Name'), h('div', { class: 'ed-row' }, input, rename)),
+    h('section', null, h('div', { class: 'lab' }, 'Color'), colors),
+    h('section', null,
+      toggle('Star', "Show this tag's color in the corner of every file that has it.", m.star, () => toggleStar(tag)),
+      toggle('Favorite', 'List this tag first in suggestions and in the filter row.', m.fav, () => toggleFav(tag))),
+    h('div', { class: 'row' },
+      h('button', { class: 'btn danger-o', type: 'button', onclick: () => confirmDeleteTag(tag, fromList) }, 'Delete tag'),
+      h('button', { class: 'btn primary', type: 'button', onclick: () => fromList ? openTags() : closeSheet() }, fromList ? 'Back' : 'Done')),
+  ]);
+}
+
+function confirmDeleteTag(tag, fromList) {
+  const n = tagCounts().get(tag) || 0;
+  const go = h('button', { class: 'btn danger', type: 'button', onclick: run }, 'Delete tag');
+  async function run() {
+    sheetLocked = true; go.disabled = true; go.textContent = 'Deleting…';
+    const done = await deleteTag(tag);
+    sheetLocked = false;
+    if (done === false) { openTagEditor(tag, fromList); return; }
+    toast(`Deleted the tag “${tag}”.`);
+    if (fromList) openTags(); else closeSheet(true);
+  }
+  openSheet(`Delete “${tag}”?`, [
+    h('p', { class: 'lede' }, n ? `It will be taken off ${plural(n, 'file')}. The files stay on the shelf.` : 'No file has it right now. Its color, star and heart are forgotten.'),
+    h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => openTagEditor(tag, fromList) }, 'Cancel'), go),
+  ]);
+}
+
+function confirmMerge(old, nn, fromList) {
+  const a = tagCounts().get(old) || 0, b = tagCounts().get(nn) || 0;
+  const go = h('button', { class: 'btn primary', type: 'button', onclick: run }, 'Merge');
+  async function run() {
+    sheetLocked = true; go.disabled = true; go.textContent = 'Merging…';
+    const done = await renameTag(old, nn);
+    sheetLocked = false;
+    if (done) { toast(`Merged into “${done}”.`); openTagEditor(done, fromList); } else openTagEditor(old, fromList);
+  }
+  openSheet('Merge tags?', [
+    h('p', { class: 'lede' }, `“${nn}” is already a tag on ${plural(b, 'file')}. Merging renames “${old}” to “${nn}” on ${plural(a, 'file')}. A file that has both keeps just one.`),
+    h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => openTagEditor(old, fromList) }, 'Cancel'), go),
   ]);
 }
 
@@ -486,8 +666,12 @@ async function openInfo() {
           : 'Not reported by this browser.'),
       persisted === false ? h('button', { class: 'btn', type: 'button', onclick: async () => { try { await navigator.storage.persist(); } catch (e) { /* ignore */ } openInfo(); } }, 'Ask to protect') : null),
     h('section', null,
+      h('div', { class: 'lab' }, 'Tags'),
+      h('p', { class: 'small' }, 'Rename, recolor or delete tags. Star a tag to show its color in the corner of its files, and heart it to list it first. You can also press and hold a tag in the filter row.'),
+      h('button', { class: 'btn', type: 'button', onclick: () => openTags() }, 'Manage tags')),
+    h('section', null,
       h('div', { class: 'lab' }, 'Tag backup'),
-      h('p', { class: 'small' }, 'Save a small file with your file names and tags (no photos in it). If the phone ever clears this app, add your files again, then restore the tags from it. Save it to Files or email it to yourself.'),
+      h('p', { class: 'small' }, 'Save a small file with your file names, tags, and each tag\'s color, star and heart (no photos in it). If the phone ever clears this app, add your files again, then restore the tags from it. Save it to Files or email it to yourself.'),
       h('p', { class: 'small' }, lastBackup() ? `Last saved ${fmtDate(lastBackup().at)}: ${plural(lastBackup().items, 'tagged item')}.` : 'Not saved yet.'),
       h('div', { class: 'opts' },
         h('button', { class: 'btn', type: 'button', onclick: saveTagBackup }, 'Save tag backup'),
@@ -514,7 +698,9 @@ function backupName() {
 }
 function backupText() {
   const rows = S.items.filter(it => it.tags.length).map(it => JSON.stringify({ id: it.id, name: it.name, kind: it.kind, size: it.size, tags: it.tags }));
-  return { count: rows.length, text: '{\n"app": "media-shelf",\n"format": 1,\n"saved": ' + JSON.stringify(new Date().toISOString()) + ',\n"items": [\n' + rows.join(',\n') + '\n]\n}\n' };
+  const used = tagCounts(); // settings of tags no file has any more are not worth keeping
+  const look = [...S.meta.values()].filter(m => used.has(m.name)).sort((a, b) => a.name.localeCompare(b.name)).map(m => JSON.stringify({ name: m.name, color: m.color, star: m.star, fav: m.fav }));
+  return { count: rows.length, looks: look.length, text: '{\n"app": "media-shelf",\n"format": 1,\n"saved": ' + JSON.stringify(new Date().toISOString()) + ',\n"tags": [\n' + look.join(',\n') + '\n],\n"items": [\n' + rows.join(',\n') + '\n]\n}\n' };
 }
 /* Opens the share sheet (Save to Files, Mail, ...) where the browser allows it, otherwise downloads the file. */
 async function saveTextFile(name, text) {
@@ -535,8 +721,8 @@ async function saveTextFile(name, text) {
   return 'downloaded';
 }
 async function saveTagBackup() {
-  const { count, text } = backupText();
-  if (!count) { toast('No tags to save yet.'); return; }
+  const { count, looks, text } = backupText();
+  if (!count && !looks) { toast('No tags to save yet.'); return; }
   const how = await saveTextFile(backupName(), text);
   if (how === 'cancelled') return;
   pref.set('backup', JSON.stringify({ at: Date.now(), items: count }));
@@ -552,7 +738,9 @@ function readBackup(data) {
     const tags = [...new Set(x.tags.filter(t => typeof t === 'string').map(normTag).filter(Boolean))];
     if (tags.length) rows.push({ id: typeof x.id === 'string' ? x.id : '', name: x.name, kind: x.kind, size: Number(x.size) || 0, tags });
   }
-  return { saved: Date.parse(data.saved), rows };
+  const looks = [];
+  for (const x of Array.isArray(data.tags) ? data.tags : []) { const m = normMeta(x); if (m) looks.push(m); } // older backups have no tag settings
+  return { saved: Date.parse(data.saved), rows, looks };
 }
 const group = (list, key) => { const m = new Map(); for (const x of list) { const k = key(x); if (m.has(k)) m.get(k).push(x); else m.set(k, [x]); } return m; };
 /* Work out which backed-up tags belong on which files here. Tags are only ever added, never removed. */
@@ -574,32 +762,41 @@ function planRestore(rows) {
   for (const { it, tags } of pairs) if (tags.some(t => !it.tags.includes(t))) updates.push({ it, next: [...new Set([...it.tags, ...tags])] });
   return { matched: pairs.length, updates, missing };
 }
+/* Colors, stars and hearts from a backup go to tags on this shelf (after the restore) that have no settings yet. Settings made here are never overwritten. */
+function planLooks(looks, updates) {
+  const after = new Set(tagCounts().keys());
+  for (const u of updates) for (const t of u.next) after.add(t);
+  return looks.filter(m => after.has(m.name) && !S.meta.has(m.name));
+}
 async function onBackupFile(file) {
   if (!file) return;
   let parsed = null;
   try { if (file.size <= 20 * 1048576) parsed = readBackup(JSON.parse(await file.text())); } catch (e) { parsed = null; }
   if (!parsed) { toast("That file isn't a Shelf tag backup."); return; }
-  if (!parsed.rows.length) { toast('That backup has no tags in it.'); return; }
+  if (!parsed.rows.length && !parsed.looks.length) { toast('That backup has no tags in it.'); return; }
   const plan = planRestore(parsed.rows);
+  const looks = planLooks(parsed.looks, plan.updates), work = plan.updates.length || looks.length;
   const go = h('button', { class: 'btn primary', type: 'button', onclick: apply }, 'Restore');
   async function apply() {
     sheetLocked = true; go.disabled = true; go.textContent = 'Saving…';
     try {
-      await putItems(plan.updates.map(u => ({ ...u.it, tags: u.next })));
+      await tagTx(plan.updates.map(u => ({ ...u.it, tags: u.next })), looks, []);
       for (const u of plan.updates) u.it.tags = u.next;
-      toast(`Restored tags on ${plural(plan.updates.length, 'file')}.`);
+      for (const m of looks) S.meta.set(m.name, m);
+      toast(plan.updates.length ? `Restored tags on ${plural(plan.updates.length, 'file')}.` : `Restored the look of ${plural(looks.length, 'tag')}.`);
     } catch (e) { toast("Couldn't save tags on this phone."); }
     sheetLocked = false; closeSheet(true); settle();
   }
   const when = isNaN(parsed.saved) ? '' : ' from ' + fmtDate(parsed.saved);
   openSheet('Restore tags', [
-    h('p', { class: 'lede' }, `This backup${when} has tags for ${plural(parsed.rows.length, 'file')}.`),
-    h('p', { class: 'small' }, plan.updates.length
+    h('p', { class: 'lede' }, `This backup${when} has tags for ${plural(parsed.rows.length, 'file')}${parsed.looks.length ? ` and settings for ${plural(parsed.looks.length, 'tag')}` : ''}.`),
+    parsed.rows.length ? h('p', { class: 'small' }, plan.updates.length
       ? `${plural(plan.matched, 'file')} on this shelf match by name, and ${plural(plan.updates.length, 'file')} would get new tags. No tags are removed.`
-      : plan.matched ? 'Every matching file on this shelf already has these tags.' : 'None of these files are on this shelf yet.'),
+      : plan.matched ? 'Every matching file on this shelf already has these tags.' : 'None of these files are on this shelf yet.') : null,
+    looks.length ? h('p', { class: 'small' }, `${plural(looks.length, 'tag')} would get back ${looks.length === 1 ? 'its' : 'their'} color, star or heart. Settings you have already made here are kept.`) : null,
     plan.missing ? h('p', { class: 'small' }, `${plural(plan.missing, 'file')} in the backup ${plan.missing === 1 ? "isn't" : "aren't"} here. Add them with the same file names, then restore again.`) : null,
     h('div', { class: 'row' },
-      plan.updates.length ? [h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Cancel'), go] : h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Close')),
+      work ? [h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Cancel'), go] : h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Close')),
   ]);
 }
 
@@ -858,11 +1055,25 @@ function tapTag(t) {
   refilter();
   $('chips').scrollLeft = 0;
 }
+/* A tag in the filter row: tap to filter, press and hold to edit it. */
 function tagChip(t, n) {
   const st = tagState(t);
-  return h('button', { class: 'tag', type: 'button', 'aria-pressed': String(!!st), 'data-state': st, onclick: () => tapTag(t) },
+  let timer = 0, x = 0, y = 0, held = false;
+  const stop = () => { clearTimeout(timer); timer = 0; };
+  const b = h('button', {
+    class: 'tag' + colorClass(t), style: colorStyle(t), type: 'button', 'aria-pressed': String(!!st), 'data-state': st,
+    oncontextmenu: e => e.preventDefault(),
+    onclick: () => { if (held) { held = false; return; } tapTag(t); },
+    onpointerdown: e => {
+      held = false; x = e.clientX; y = e.clientY; stop();
+      timer = setTimeout(() => { timer = 0; held = true; try { navigator.vibrate && navigator.vibrate(12); } catch (err) { /* not supported */ } openTagEditor(t, false); }, 550);
+    },
+    onpointermove: e => { if (timer && Math.hypot(e.clientX - x, e.clientY - y) > 8) stop(); },
+    onpointerup: stop, onpointercancel: stop, onpointerleave: stop,
+  },
     st === 'any' ? h('i', { class: 'op' }, 'or') : st === 'not' ? h('i', { class: 'op' }, 'not') : null,
-    h('span', { class: 'nm' }, t), h('b', null, n));
+    h('span', { class: 'nm' }, t), heart(t), h('b', null, n));
+  return b;
 }
 function renderChips() {
   const frag = document.createDocumentFragment();
@@ -877,7 +1088,7 @@ function renderChips() {
     for (const it of S.items) if (!it.tags.length) untagged++;
     if (untagged) frag.append(h('button', { class: 'tag', type: 'button', 'aria-pressed': String(S.untagged), onclick: () => { S.untagged = !S.untagged; refilter(); $('chips').scrollLeft = 0; } }, 'untagged', h('b', null, untagged)));
     const rank = t => ({ all: 0, any: 1, not: 2 })[tagState(t)] ?? 3; // chips that are on come first: required, any of, left out
-    const ranked = [...tagCounts()].sort((a, b) => rank(a[0]) - rank(b[0]) || byCount(a, b));
+    const ranked = [...tagCounts()].sort((a, b) => rank(a[0]) - rank(b[0]) || byRank(a, b)); // then favorites, then the busiest
     for (const [t, n] of ranked) frag.append(tagChip(t, n));
     if (ranked.length >= 2) { // the mode button only makes sense once there is more than one tag to combine
       pill.hidden = false;
@@ -932,11 +1143,33 @@ function makeTile(it) {
     img,
     it.kind === 'gif' ? h('span', { class: 'badge' }, 'GIF') : null,
     it.kind === 'video' ? h('span', { class: 'badge' }, icon('play', 10), it.dur ? fmtDur(it.dur) : 'VIDEO') : null,
+    h('span', { class: 'flag', 'aria-hidden': 'true', hidden: true }, h('i')),
     h('span', { class: 'tick' }, icon('check', 14)));
-  tile._img = img; tile._url = null; tile._on = false;
+  tile._img = img; tile._url = null; tile._on = false; tile._flag = tile.querySelector('.flag'); tile._fk = '';
+  tile.setAttribute('aria-label', KIND[it.kind] + ': ' + it.name);
   img.addEventListener('error', () => tile.classList.add('broken'));
   io.observe(tile);
   return tile;
+}
+/* The corner flag: the colors of this file's starred tags, up to three, favorites first. */
+function flagColors(it) {
+  const hit = it.tags.filter(isStar).sort((a, b) => (isFav(b) - isFav(a)) || a.localeCompare(b));
+  const out = [];
+  for (const t of hit) { const c = tagColor(t); if (c && !out.includes(c)) out.push(c); if (out.length === 3) break; }
+  return out;
+}
+function paintFlag(tile, it) {
+  const cols = flagColors(it), key = cols.join(',');
+  if (tile._fk === key) return;
+  tile._fk = key;
+  const fl = tile._flag;
+  fl.hidden = !cols.length;
+  if (!cols.length) { fl.firstChild.style.background = ''; return; }
+  // Only the first half of the diagonal is visible (the triangle), shared out between the colors; the corner color gets a little extra.
+  const cut = cols.length === 2 ? [0, 27, 100] : [0, 19, 35, 100];
+  fl.firstChild.style.background = cols.length === 1 ? cols[0]
+    : 'linear-gradient(135deg,' + cols.map((c, i) => `${c} ${cut[i]}% ${cut[i + 1]}%`).join(',') + ')';
+  fl.dataset.n = cols.length;
 }
 function renderGrid(vis) {
   const shown = vis.slice(0, S.limit);
@@ -944,6 +1177,7 @@ function renderGrid(vis) {
   for (const it of shown) {
     let t = tiles.get(it.id);
     if (!t) { t = makeTile(it); tiles.set(it.id, t); }
+    paintFlag(t, it);
     const on = S.picked.has(it.id);
     t.classList.toggle('sel', on);
     if (S.select) t.setAttribute('aria-pressed', String(on)); else t.removeAttribute('aria-pressed');
@@ -1039,7 +1273,7 @@ function suggestTags() {
   const ty = typing(), { token, whole } = ty;
   let list = [...tagCounts()].filter(([t]) => !tagState(t));
   if (token) list = list.filter(([t]) => t.includes(token) || (whole && t.includes(whole)));
-  list.sort((a, b) => (Number(b[0].startsWith(token)) - Number(a[0].startsWith(token))) || byCount(a, b));
+  list.sort((a, b) => (isFav(b[0]) - isFav(a[0])) || (Number(b[0].startsWith(token)) - Number(a[0].startsWith(token))) || byCount(a, b)); // favorites first
   return { list: list.slice(0, 8), token, ty };
 }
 function renderSuggest() {
@@ -1049,7 +1283,7 @@ function renderSuggest() {
   if (!list.length) { box.hidden = true; return; }
   box.replaceChildren(
     h('div', { class: 'lab' }, (token ? 'Tags' : 'Popular tags') + ' · ' + PICK_HINT[pickHow(ty)]),
-    ...list.map(([t, n]) => h('button', { class: 'tag sug', type: 'button', onpointerdown: e => e.preventDefault(), onmousedown: e => e.preventDefault(), onclick: () => pickSuggestion(t) }, t, h('b', null, n))));
+    ...list.map(([t, n]) => h('button', { class: 'tag sug' + colorClass(t), style: colorStyle(t), type: 'button', onpointerdown: e => e.preventDefault(), onmousedown: e => e.preventDefault(), onclick: () => pickSuggestion(t) }, t, heart(t), h('b', null, n))));
   box.hidden = false;
 }
 function pickSuggestion(tag) {
