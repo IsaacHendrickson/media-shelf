@@ -61,7 +61,7 @@ function toast(msg) {
 }
 
 /* ---------- state ---------- */
-const S = { mode: 'connecting', items: [], byId: new Map(), q: '', type: 'all', tags: new Set(), untagged: false, select: false, picked: new Set(), viewing: null, viewList: [], usage: null, sort: 'added', limit: PAGE };
+const S = { mode: 'connecting', items: [], byId: new Map(), q: '', type: 'all', tags: new Set(), anyTags: new Set(), notTags: new Set(), tagMode: 'all', untagged: false, select: false, picked: new Set(), viewing: null, viewList: [], usage: null, sort: 'added', limit: PAGE };
 let DB = null, viewerEd = null, viewerLast = null, sheetLast = null, sheetLocked = false;
 const tiles = new Map();
 
@@ -79,18 +79,49 @@ function tagCounts() {
 }
 const byCount = (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]);
 
+/* ---------- the search box language ----------
+   word        the name or a tag contains it        #word    a tag contains it (not the name)
+   -word       leave out anything that matches      "a b"    a phrase with spaces
+   a or b      either one will do                   Everything else must match: "x y z or w -v"
+   means x AND y AND (z OR w) AND NOT v. Tapped tag chips are added on top of whatever is typed. */
+function tokenize(q) {
+  const out = [], re = /([-#]*)(?:["“”]([^"“”]*)(?:["“”]|$)|(\S+))/g;
+  let m;
+  while ((m = re.exec(q))) {
+    const quoted = m[2] != null;
+    let pre = m[1], text = (quoted ? m[2] : m[3]).trim();
+    if (!quoted && !/[^-#]/.test(text)) { pre += text; text = ''; } // just "-" or "#" typed so far
+    out.push({ pre, text, quoted, start: m.index, end: m.index + m[0].length });
+  }
+  return out;
+}
+const isOr = t => !t.quoted && !t.pre && (t.text.toLowerCase() === 'or' || t.text === '|');
+function parseQuery(q) {
+  const groups = [];
+  let join = false; // the last thing seen was "or"
+  for (const tk of tokenize(q)) {
+    if (isOr(tk)) { join = groups.length > 0; continue; }
+    const w = tk.text.toLowerCase();
+    if (!w) continue;
+    const term = { w, neg: tk.pre.includes('-'), tagOnly: tk.pre.includes('#') };
+    if (join) groups[groups.length - 1].push(term); else groups.push([term]);
+    join = false;
+  }
+  return groups;
+}
+const termHit = (it, name, t) => (!t.tagOnly && name.includes(t.w)) || it.tags.some(g => g.includes(t.w));
+
 function visible() {
-  const words = S.q.toLowerCase().split(/\s+/).filter(Boolean);
+  const groups = parseQuery(S.q), any = [...S.anyTags], none = [...S.notTags];
   return S.items.filter(it => {
     if (S.type !== 'all' && it.kind !== S.type) return false;
     if (S.untagged && it.tags.length) return false;
     for (const t of S.tags) if (!it.tags.includes(t)) return false;
-    const name = it.name.toLowerCase();
-    for (const w of words) {
-      if (w.startsWith('#')) {
-        const k = w.slice(1);
-        if (k && !it.tags.some(t => t.includes(k))) return false;
-      } else if (!name.includes(w) && !it.tags.some(t => t.includes(w))) return false;
+    if (any.length && !any.some(t => it.tags.includes(t))) return false;
+    for (const t of none) if (it.tags.includes(t)) return false;
+    if (groups.length) {
+      const name = it.name.toLowerCase();
+      for (const g of groups) if (!g.some(t => termHit(it, name, t) !== t.neg)) return false;
     }
     return true;
   });
@@ -160,7 +191,7 @@ async function removeItems(ids) {
 /* Re-check selection, filters and the open viewer after the library changed. */
 function settle() {
   const counts = tagCounts();
-  for (const t of [...S.tags]) if (!counts.has(t)) S.tags.delete(t);
+  for (const set of [S.tags, S.anyTags, S.notTags]) for (const t of [...set]) if (!counts.has(t)) set.delete(t);
   for (const id of [...S.picked]) if (!S.byId.has(id)) S.picked.delete(id);
   for (const [id, t] of tiles) if (!S.byId.has(id)) { io.unobserve(t); thumbOut(t); tiles.delete(id); }
   render();
@@ -806,19 +837,37 @@ function navigate(dir) {
 /* ---------- rendering ---------- */
 function render() {
   const vis = S.mode === 'ready' ? visible() : [];
-  renderStatus(vis); renderChips(); renderGrid(vis); renderSelbar(); renderStore(); renderSuggest();
+  renderStatus(vis); renderChips(); renderSummary(); renderGrid(vis); renderSelbar(); renderStore(); renderSuggest();
 }
 function renderStatus(vis) {
   const ready = S.mode === 'ready';
   $('count').textContent = ready ? plural(S.items.length, 'item') : '';
-  const filtered = S.q.trim() || S.type !== 'all' || S.tags.size || S.untagged;
+  const filtered = S.q.trim() || S.type !== 'all' || S.tags.size || S.anyTags.size || S.notTags.size || S.untagged;
   $('hits').textContent = ready && filtered ? vis.length + '/' + S.items.length : '';
   $('clearQ').hidden = !S.q;
   $('infoBtn').hidden = !ready;
 }
 function refilter() { S.limit = PAGE; render(); }
+/* A tag filter is one of: required (all), one of a group where any will do (any), or left out (not). */
+const TAP_MODES = ['all', 'any', 'not'];
+const TAP_HINT = { all: 'Tapping a tag now requires it.', any: 'Tapping tags now allows files that have any one of them.', not: 'Tapping a tag now leaves out files that have it.' };
+const tagState = t => S.tags.has(t) ? 'all' : S.anyTags.has(t) ? 'any' : S.notTags.has(t) ? 'not' : null;
+function tapTag(t) {
+  if (S.tags.delete(t) || S.anyTags.delete(t) || S.notTags.delete(t)) { /* it was on: now off */ }
+  else ({ all: S.tags, any: S.anyTags, not: S.notTags })[S.tagMode].add(t);
+  refilter();
+  $('chips').scrollLeft = 0;
+}
+function tagChip(t, n) {
+  const st = tagState(t);
+  return h('button', { class: 'tag', type: 'button', 'aria-pressed': String(!!st), 'data-state': st, onclick: () => tapTag(t) },
+    st === 'any' ? h('i', { class: 'op' }, 'or') : st === 'not' ? h('i', { class: 'op' }, 'not') : null,
+    h('span', { class: 'nm' }, t), h('b', null, n));
+}
 function renderChips() {
   const frag = document.createDocumentFragment();
+  const pill = $('tagMode');
+  pill.hidden = true;
   for (const [k, label] of [['all', 'All'], ['image', 'Photos'], ['gif', 'GIFs'], ['video', 'Videos']]) {
     frag.append(h('button', { class: 'chip', type: 'button', 'aria-pressed': String(S.type === k), onclick: () => { S.type = k; refilter(); } }, label));
   }
@@ -827,12 +876,29 @@ function renderChips() {
     let untagged = 0;
     for (const it of S.items) if (!it.tags.length) untagged++;
     if (untagged) frag.append(h('button', { class: 'tag', type: 'button', 'aria-pressed': String(S.untagged), onclick: () => { S.untagged = !S.untagged; refilter(); $('chips').scrollLeft = 0; } }, 'untagged', h('b', null, untagged)));
-    const ranked = [...tagCounts()].sort(byCount);
-    for (const [t, n] of [...ranked.filter(([t]) => S.tags.has(t)), ...ranked.filter(([t]) => !S.tags.has(t))]) {
-      frag.append(h('button', { class: 'tag', type: 'button', 'aria-pressed': String(S.tags.has(t)), onclick: () => { if (S.tags.has(t)) S.tags.delete(t); else S.tags.add(t); refilter(); $('chips').scrollLeft = 0; } }, t, h('b', null, n)));
+    const rank = t => ({ all: 0, any: 1, not: 2 })[tagState(t)] ?? 3; // chips that are on come first: required, any of, left out
+    const ranked = [...tagCounts()].sort((a, b) => rank(a[0]) - rank(b[0]) || byCount(a, b));
+    for (const [t, n] of ranked) frag.append(tagChip(t, n));
+    if (ranked.length >= 2) { // the mode button only makes sense once there is more than one tag to combine
+      pill.hidden = false;
+      pill.textContent = S.tagMode;
+      pill.dataset.mode = S.tagMode;
+      pill.setAttribute('aria-label', TAP_HINT[S.tagMode] + ' Tap to change.');
     }
   }
   $('chips').replaceChildren(frag);
+}
+/* One line that says how the search was understood, shown only when it goes beyond plain "all of these". */
+function renderSummary() {
+  const groups = parseQuery(S.q), box = $('qsum');
+  const fancy = S.anyTags.size || S.notTags.size || groups.some(g => g.length > 1 || g[0].neg);
+  if (!fancy || S.mode !== 'ready') { box.hidden = true; return; }
+  const parts = [...S.tags];
+  for (const g of groups) { const w = g.map(t => (t.neg ? 'not ' : '') + t.w); parts.push(w.length > 1 ? '(' + w.join(' or ') + ')' : w[0]); }
+  if (S.anyTags.size) { const a = [...S.anyTags]; parts.push(a.length > 1 ? '(' + a.join(' or ') + ')' : a[0]); }
+  for (const t of S.notTags) parts.push('not ' + t);
+  box.textContent = 'Showing: ' + parts.join(' and ');
+  box.hidden = false;
 }
 
 /* Thumbnails are read from the database only while their tile is near the screen. */
@@ -947,43 +1013,67 @@ function installNote() {
 /* ---------- actions ---------- */
 function setSelect(on) { S.select = on; if (!on) S.picked.clear(); render(); }
 function togglePick(id) { if (S.picked.has(id)) S.picked.delete(id); else S.picked.add(id); renderSelection(); }
-function clearFilters() { S.q = ''; $('q').value = ''; S.type = 'all'; S.tags.clear(); S.untagged = false; refilter(); }
+function clearFilters() { S.q = ''; $('q').value = ''; S.type = 'all'; S.tags.clear(); S.anyTags.clear(); S.notTags.clear(); S.untagged = false; refilter(); }
 function pickFiles() { $('file').click(); }
 
 /* ---------- search: tag suggestions ---------- */
 const qInput = $('q');
+/* What is being typed: the word at the end of the box (while there is no space after it) and whether "or" came just before it. */
+function typing() {
+  const raw = qInput.value, toks = tokenize(raw), last = toks[toks.length - 1];
+  const open = last && last.end === raw.length ? last : null;
+  const prev = open ? toks[toks.length - 2] : last;
+  return {
+    raw, open,
+    token: open ? open.text.toLowerCase() : '',
+    whole: raw.trim().toLowerCase().replace(/^[-#"“”]+/, '').replace(/["“”]/g, ''),
+    neg: !!(open && open.pre.includes('-')),
+    afterOr: !!(prev && isOr(prev)),
+  };
+}
+/* A picked tag becomes a chip (required, any of, or left out, as the mode button says; a typed "-" leaves it out),
+   except after a typed "or", where the tag is written into the box so the "or" keeps working. */
+const pickHow = ty => ty.afterOr ? 'text' : ty.neg ? 'not' : S.tagMode;
+const PICK_HINT = { all: 'tap to require', any: 'tap for any of', not: 'tap to leave out', text: 'tap to add' };
 function suggestTags() {
-  const raw = qInput.value.toLowerCase();
-  const words = raw.split(/\s+/);
-  const token = (words[words.length - 1] || '').replace(/^#+/, '');
-  const whole = raw.trim().replace(/^#+/, '');
-  let list = [...tagCounts()].filter(([t]) => !S.tags.has(t));
+  const ty = typing(), { token, whole } = ty;
+  let list = [...tagCounts()].filter(([t]) => !tagState(t));
   if (token) list = list.filter(([t]) => t.includes(token) || (whole && t.includes(whole)));
   list.sort((a, b) => (Number(b[0].startsWith(token)) - Number(a[0].startsWith(token))) || byCount(a, b));
-  return { list: list.slice(0, 8), token };
+  return { list: list.slice(0, 8), token, ty };
 }
 function renderSuggest() {
   const box = $('suggest');
   if (document.activeElement !== qInput || S.mode !== 'ready') { box.hidden = true; return; }
-  const { list, token } = suggestTags();
+  const { list, token, ty } = suggestTags();
   if (!list.length) { box.hidden = true; return; }
   box.replaceChildren(
-    h('div', { class: 'lab' }, token ? 'Tags' : 'Popular tags'),
+    h('div', { class: 'lab' }, (token ? 'Tags' : 'Popular tags') + ' · ' + PICK_HINT[pickHow(ty)]),
     ...list.map(([t, n]) => h('button', { class: 'tag sug', type: 'button', onpointerdown: e => e.preventDefault(), onmousedown: e => e.preventDefault(), onclick: () => pickSuggestion(t) }, t, h('b', null, n))));
   box.hidden = false;
 }
-function pickSuggestion(t) {
-  const raw = qInput.value;
-  const whole = raw.trim().toLowerCase().replace(/^#+/, '');
-  const words = raw.split(/\s+/);
-  words.pop(); // the word being typed is replaced by the tag filter
-  qInput.value = whole && t.includes(whole) ? '' : words.join(' ') + (words.length ? ' ' : '');
+function pickSuggestion(tag) {
+  const ty = typing(), how = pickHow(ty);
+  const before = ty.open ? ty.raw.slice(0, ty.open.start) : ty.raw; // everything except the word being typed
+  if (how === 'text') {
+    qInput.value = before + (ty.open ? ty.open.pre : '') + (tag.includes(' ') ? '"' + tag + '"' : tag) + ' ';
+  } else {
+    qInput.value = ty.whole && tag.includes(ty.whole) ? '' : before;
+    ({ all: S.tags, any: S.anyTags, not: S.notTags })[how].add(tag);
+  }
   S.q = qInput.value;
-  S.tags.add(t);
   refilter();
   $('chips').scrollLeft = 0;
   qInput.focus();
 }
+/* the ALL / ANY / NOT button in the search box: what tapping a tag does */
+$('tagMode').addEventListener('pointerdown', e => e.preventDefault()); // keep the keyboard and suggestions open
+$('tagMode').addEventListener('mousedown', e => e.preventDefault());
+$('tagMode').addEventListener('click', () => {
+  S.tagMode = TAP_MODES[(TAP_MODES.indexOf(S.tagMode) + 1) % TAP_MODES.length];
+  toast(TAP_HINT[S.tagMode]);
+  render();
+});
 qInput.addEventListener('focus', renderSuggest);
 qInput.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== qInput) $('suggest').hidden = true; }, 200));
 
