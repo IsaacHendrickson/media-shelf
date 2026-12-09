@@ -594,17 +594,21 @@ async function shareItems(ids) {
   await shareFiles(files);
 }
 
-/* ---------- viewer: a strip of up to three slides (previous, current, next) ---------- */
-const vs = { recs: new Map(), order: [], timer: 0 };
+/* ---------- viewer: a long strip of slides that snaps like a carousel ----------
+   The strip holds a wide window of slides (WIN on each side of the current file) so a fast run of
+   swipes never reaches its end. Slides are empty boxes until they are near the screen: only the
+   current file and its two neighbours hold a picture, and only the settled file plays a video.
+   The window is re-centred only when the strip is at rest and the current file is close to its edge. */
+const WIN = 150, EDGE = 30;
+const vs = { recs: new Map(), order: [], index: new Map(), loaded: new Set(), timer: 0, raf: 0, goal: null, waits: 0, touching: false, touchT: 0 };
 const track = $('vTrack');
 const reduceMotion = () => window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 function recFor(id) {
   let r = vs.recs.get(id);
   if (!r) {
-    r = { id, el: h('div', { class: 'v-slide' }), url: null, purl: null, blob: null, vid: null, poster: null, active: false, dead: false };
+    r = { id, el: h('div', { class: 'v-slide' }), url: null, purl: null, blob: null, vid: null, poster: null, active: false, dead: false, loaded: false, gen: 0 };
     vs.recs.set(id, r);
-    loadSlide(r);
   }
   return r;
 }
@@ -612,6 +616,9 @@ const cantShow = r => { if (!r.dead) { r.vid = null; r.el.replaceChildren(h('p',
 async function loadSlide(r) {
   const it = S.byId.get(r.id);
   if (!it) return;
+  const gen = ++r.gen; // unloading bumps this, so a read that finishes after that is ignored
+  const stale = () => r.dead || r.gen !== gen;
+  r.loaded = true; vs.loaded.add(r);
   r.el.replaceChildren(h('p', { class: 'v-note' }, 'Loading…'));
   if (it.kind === 'video') {
     // Neighbouring videos show their preview only; the real video loads when it becomes current.
@@ -620,15 +627,15 @@ async function loadSlide(r) {
     if (it.thumb) {
       try {
         const tb = await dbGet('thumbs', r.id);
-        if (!r.dead && tb) { r.purl = URL.createObjectURL(tb); r.poster.replaceChildren(h('img', { src: r.purl, alt: '' }), h('span', { class: 'v-play' }, icon('play', 28))); }
+        if (!stale() && tb) { r.purl = URL.createObjectURL(tb); r.poster.replaceChildren(h('img', { src: r.purl, alt: '' }), h('span', { class: 'v-play' }, icon('play', 28))); }
       } catch (e) { /* the placeholder stays */ }
     }
-    if (r.active) mountVideo(r);
+    if (!stale() && r.active) mountVideo(r);
     return;
   }
   let blob = null;
   try { blob = await dbGet('blobs', r.id); } catch (e) { /* handled below */ }
-  if (r.dead) return;
+  if (stale()) return;
   if (!blob) { r.el.replaceChildren(h('p', { class: 'v-note' }, "This file can't be read from storage.")); return; }
   r.blob = blob; r.url = URL.createObjectURL(blob);
   const img = h('img', { src: r.url, alt: it.name, draggable: 'false' });
@@ -655,40 +662,93 @@ function unmountVideo(r) {
   if (r.poster) r.el.replaceChildren(r.poster);
 }
 function disposeRec(r) {
-  r.dead = true; r.active = false;
+  r.dead = true; r.active = false; r.gen++;
+  vs.loaded.delete(r);
   try { if (r.vid) r.vid.pause(); } catch (e) { /* ignore */ }
   if (r.url) URL.revokeObjectURL(r.url);
   if (r.purl) URL.revokeObjectURL(r.purl);
   r.el.remove();
   vs.recs.delete(r.id);
 }
+/* Give a slide that is no longer near the screen back its memory; it stays in the strip as an empty box. */
+function unloadSlide(r) {
+  r.gen++; r.loaded = false; r.active = false;
+  vs.loaded.delete(r);
+  unmountVideo(r);
+  if (r.url) { URL.revokeObjectURL(r.url); r.url = null; }
+  if (r.purl) { URL.revokeObjectURL(r.purl); r.purl = null; }
+  r.blob = null; r.poster = null; r.vid = null;
+  r.el.replaceChildren();
+}
+/* Only the slides next to position k hold a picture; ones that drifted away are emptied. */
+function loadAround(k) {
+  for (let j = k - 1; j <= k + 1; j++) {
+    const id = vs.order[j], r = id && vs.recs.get(id);
+    if (r && !r.loaded) loadSlide(r);
+  }
+  for (const r of [...vs.loaded]) if (Math.abs(vs.index.get(r.id) - k) > 2) unloadSlide(r);
+}
+/* Exactly one slide may play: the current file once the strip has come to rest (null = none). */
+function setActive(id) {
+  for (const r of vs.recs.values()) {
+    const on = r.id === id;
+    if (on === r.active) continue;
+    r.active = on;
+    const it = S.byId.get(r.id);
+    if (!it || it.kind !== 'video') continue;
+    if (on) mountVideo(r); else unmountVideo(r);
+  }
+}
 
-/* Lay out previous / current / next and park the strip on the current slide. */
+/* Lay out a window of slides around the current file and park the strip on it. */
 function buildTrack() {
   const list = S.viewList, i = list.indexOf(S.viewing);
-  const want = [list[i - 1], list[i], list[i + 1]].filter(Boolean);
+  if (i < 0) return;
+  const want = list.slice(Math.max(0, i - WIN), i + WIN + 1);
   vs.order = want;
-  for (const [id, r] of [...vs.recs]) if (!want.includes(id)) disposeRec(r);
-  const els = [];
-  for (const id of want) {
-    const r = recFor(id), isVideo = S.byId.get(id).kind === 'video';
-    if (id === S.viewing && !r.active) { r.active = true; if (isVideo) mountVideo(r); }
-    else if (id !== S.viewing && r.active) { r.active = false; if (isVideo) unmountVideo(r); }
-    els.push(r.el);
-  }
-  track.replaceChildren(...els);
+  vs.index = new Map(want.map((id, k) => [id, k]));
+  vs.goal = null;
+  const keep = new Set(want);
+  for (const [id, r] of [...vs.recs]) if (!keep.has(id)) disposeRec(r);
+  track.replaceChildren(...want.map(id => recFor(id).el));
   alignTrack();
+  loadAround(vs.index.get(S.viewing));
+  setActive(S.viewing);
 }
-function alignTrack() { track.scrollLeft = Math.max(0, vs.order.indexOf(S.viewing)) * track.clientWidth; }
+function alignTrack() { track.scrollLeft = (vs.index.get(S.viewing) || 0) * track.clientWidth; }
 
-/* Once the strip stops moving, whichever slide it rests on becomes the current file. */
+/* While the strip moves, whichever slide is nearest the middle is the current file: the header follows it at once. */
+function followScroll() {
+  const w = track.clientWidth;
+  if (!w || $('viewer').hidden || !vs.order.length) return;
+  const k = Math.min(vs.order.length - 1, Math.max(0, Math.round(track.scrollLeft / w)));
+  loadAround(k);
+  const id = vs.order[k];
+  if (id !== S.viewing) { S.viewing = id; setActive(null); syncHeader(); }
+}
+/* Once the strip has been still for a moment: start the video, and re-centre the window if we are near its edge. */
 function settleViewer() {
   const w = track.clientWidth;
-  if (!w || $('viewer').hidden) return;
-  const id = vs.order[Math.round(track.scrollLeft / w)];
-  if (id && id !== S.viewing) { S.viewing = id; syncHeader(); buildTrack(); }
+  if (!w || $('viewer').hidden || !vs.order.length) return;
+  followScroll();
+  // A busy moment can hide scroll events from us while the strip is still gliding; only act once it really rests on a slide.
+  const x = track.scrollLeft;
+  const resting = Math.abs(x - Math.round(x / w) * w) < 1.5 && (vs.goal == null || Math.abs(x - vs.goal * w) < 1.5);
+  if (!resting && vs.waits++ < 6) { rearm(); return; }
+  vs.waits = 0; vs.goal = null;
+  setActive(S.viewing);
+  if (vs.touching && Date.now() - vs.touchT < 8000) return; // a finger is still down; touchend settles again
+  const list = S.viewList, i = vs.index.get(S.viewing), n = vs.order.length;
+  if ((i < EDGE && vs.order[0] !== list[0]) || (i > n - 1 - EDGE && vs.order[n - 1] !== list[list.length - 1])) buildTrack();
 }
-track.addEventListener('scroll', () => { clearTimeout(vs.timer); vs.timer = setTimeout(settleViewer, 100); }, { passive: true });
+const rearm = () => { clearTimeout(vs.timer); vs.timer = setTimeout(settleViewer, 100); };
+track.addEventListener('scroll', () => {
+  vs.waits = 0;
+  if (!vs.raf) vs.raf = requestAnimationFrame(() => { vs.raf = 0; followScroll(); });
+  rearm();
+}, { passive: true });
+track.addEventListener('touchstart', () => { vs.touching = true; vs.touchT = Date.now(); vs.goal = null; }, { passive: true });
+for (const ev of ['touchend', 'touchcancel']) track.addEventListener(ev, () => { vs.touching = false; rearm(); }, { passive: true });
 window.addEventListener('resize', () => { if (S.viewing) alignTrack(); });
 
 function syncHeader() {
@@ -726,16 +786,20 @@ function closeViewer() {
   if (viewerEd) viewerEd.commit();
   viewerEd = null; S.viewing = null;
   clearTimeout(vs.timer);
+  cancelAnimationFrame(vs.raf); vs.raf = 0;
   for (const r of [...vs.recs.values()]) disposeRec(r);
-  vs.order = [];
+  vs.order = []; vs.index = new Map(); vs.loaded.clear(); vs.goal = null; vs.touching = false;
   track.replaceChildren();
   $('viewer').hidden = true;
   document.body.classList.remove('noscroll');
   if (viewerLast && viewerLast.focus && document.contains(viewerLast)) viewerLast.focus();
 }
 function navigate(dir) {
-  const i = vs.order.indexOf(S.viewing) + dir;
+  const from = vs.goal != null ? vs.goal : vs.index.get(S.viewing); // quick repeated taps build on where the last one was heading
+  if (from == null) return;
+  const i = from + dir;
   if (i < 0 || i >= vs.order.length) return;
+  vs.goal = i;
   track.scrollTo({ left: i * track.clientWidth, behavior: reduceMotion() ? 'auto' : 'smooth' });
 }
 
