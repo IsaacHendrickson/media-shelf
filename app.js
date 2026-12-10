@@ -990,10 +990,26 @@ function syncHeader() {
   $('vMeta').textContent = [KIND[it.kind], fmtSize(it.size), it.w ? it.w + '×' + it.h : '', it.kind === 'video' && it.dur ? fmtDur(it.dur) : '', fmtDate(it.taken || it.added)].filter(Boolean).join(' · ');
   viewerEd = TagEditor({
     tags: it.tags, commitOnBlur: true, placeholder: 'Add a tag',
-    onChange: tags => { setTags(id, tags).catch(() => { const cur = S.byId.get(id); if (cur && viewerEd && S.viewing === id) viewerEd.setTags(cur.tags); }); },
+    onChange: tags => { setTags(id, tags).then(foldCount).catch(() => { const cur = S.byId.get(id); if (cur && viewerEd && S.viewing === id) viewerEd.setTags(cur.tags); }); },
   });
   $('vTags').replaceChildren(viewerEd.el);
+  foldCount();
 }
+/* The Tags panel under the photo can be folded away to leave just a slim bar (and the choice is remembered). */
+function foldCount() {
+  const it = S.byId.get(S.viewing), n = it ? it.tags.length : 0;
+  $('vFoldN').textContent = n ? String(n) : '';
+}
+function setFold(on) {
+  const panel = $('vPanel');
+  if (on && viewerEd) { viewerEd.commit(); if (panel.contains(document.activeElement)) document.activeElement.blur(); }
+  panel.classList.toggle('folded', on);
+  $('vFold').setAttribute('aria-expanded', String(!on));
+  pref.set('fold', on ? '1' : '0');
+  foldCount();
+}
+$('vFold').addEventListener('click', () => setFold(!$('vPanel').classList.contains('folded')));
+if (pref.get('fold', '0') === '1') { $('vPanel').classList.add('folded'); $('vFold').setAttribute('aria-expanded', 'false'); }
 function openViewer(id) {
   S.viewList = visible().map(i => i.id);
   S.viewing = id;

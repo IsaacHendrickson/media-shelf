@@ -118,6 +118,14 @@ button,input{font:inherit;color:inherit}
 .v-nav.prev{left:8px}
 .v-nav.next{right:8px}
 .v-panel{flex:none;max-height:46%;overflow:auto;padding:14px 14px calc(14px + env(safe-area-inset-bottom));border-radius:16px 16px 0 0;background:var(--surface);color:var(--ink)}
+.v-fold{display:flex;align-items:center;gap:8px;width:100%;min-height:36px;margin:-6px 0 2px;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.v-fold .lab{margin:0}
+.v-foldn{font:400 11px var(--mono);color:var(--muted)}
+.v-fold svg{margin-left:auto;color:var(--muted);transition:transform .15s}
+.v-panel.folded{padding-top:8px;padding-bottom:calc(8px + env(safe-area-inset-bottom))}
+.v-panel.folded .v-fold{margin:0}
+.v-panel.folded .v-fold svg{transform:rotate(180deg)}
+.v-panel.folded .v-body{display:none}
 .v-meta{margin:0 0 10px;font:400 11px var(--mono);letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
 .lab{margin:0 0 6px;font:500 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
 
