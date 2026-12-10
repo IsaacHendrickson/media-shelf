@@ -70,15 +70,16 @@ const S = { mode: 'connecting', items: [], byId: new Map(), folders: [], fById: 
 let DB = null, viewerEd = null, viewerLast = null, sheetLast = null, sheetLocked = false, sheetAt = 0;
 const tiles = new Map();
 
+const COLL = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }); // one shared collator is far faster than localeCompare(…, options) on every comparison
 const CMP = {
   added: (a, b) => b.added - a.added,
   taken: (a, b) => (b.taken || b.added) - (a.taken || a.added),
-  name: (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }),
+  name: (a, b) => COLL.compare(a.name, b.name),
 };
 function resortFolders() { S.folders.sort(CMP[S.sort]); S.fById = new Map(S.folders.map(f => [f.id, f])); }
-function reindex() { // which files are in at least one folder (and in how many)
+function reindex() { // file id -> the folders it is in, in the folder list's order (a file in no folder is not in the map)
   const m = new Map();
-  for (const f of S.folders) for (const id of f.items) m.set(id, (m.get(id) || 0) + 1);
+  for (const f of S.folders) for (const id of f.items) { const a = m.get(id); if (a) a.push(f); else m.set(id, [f]); }
   S.inF = m;
 }
 function resort() { S.items.sort(CMP[S.sort]); S.byId = new Map(S.items.map(i => [i.id, i])); resortFolders(); reindex(); }
@@ -515,7 +516,9 @@ function TagEditor({ tags = [], onChange = () => {}, placeholder = 'Add a tag', 
 }
 
 /* ---------- sheets ---------- */
+let sheetDone = null; // something a sheet needs to tidy up when it is closed or replaced (the folder picker lets go of its pictures)
 function openSheet(title, body) {
+  if (sheetDone) { const d = sheetDone; sheetDone = null; d(); }
   const sc = $('scrim');
   if (sc.hidden) { sheetLast = document.activeElement; sheetAt = Date.now(); }
   $('sheet').replaceChildren(
@@ -526,6 +529,7 @@ function openSheet(title, body) {
 function closeSheet(force) {
   if (sheetLocked && !force) return;
   sheetLocked = false;
+  if (sheetDone) { const d = sheetDone; sheetDone = null; d(); }
   $('scrim').hidden = true;
   $('sheet').replaceChildren();
   if (sheetLast && sheetLast.focus && document.contains(sheetLast)) sheetLast.focus();
@@ -970,10 +974,26 @@ function openNewFolder(openAfter) {
   ]);
 }
 
-/* Put files in a folder you pick, or in a new one. A file can be in as many folders as you like. */
+/* The small picture for a file (its preview, or the photo itself), or null for a video that has no preview yet. */
+function coverBlob(it) {
+  const store = it && (it.thumb ? 'thumbs' : it.kind === 'video' ? null : 'blobs');
+  return store ? dbGet(store, it.id).catch(() => null) : Promise.resolve(null);
+}
+/* Does a folder match what is typed in a search box (the same words as the main search: names, tags, #tag, -word, or)? */
+function folderHit(f, groups) {
+  const name = f.name.toLowerCase();
+  for (const g of groups) if (!g.some(t => termHit(f, name, t) !== t.neg)) return false;
+  return true;
+}
+
+/* Put files in a folder you pick, or in a new one. A file can be in as many folders as you like.
+   The list works with thousands of folders: it can be searched, only the rows on screen are drawn, and each row shows a small
+   picture of the folder's first file. */
+const PICK_ROW = 60;
 function openFolderPicker(ids) {
   ids = ids.filter(id => S.byId.has(id));
   if (!ids.length) return;
+  const idSet = new Set(ids), total = S.folders.length;
   const name = h('input', { class: 'ed-input', type: 'text', placeholder: 'New folder name', maxlength: '60', autocomplete: 'off', autocapitalize: 'sentences', enterkeyhint: 'done', 'aria-label': 'New folder name' });
   const finish = (f, n) => {
     sheetLocked = false; closeSheet(true);
@@ -982,24 +1002,83 @@ function openFolderPicker(ids) {
   };
   const fail = () => { sheetLocked = false; toast("Couldn't save that on this phone."); };
   async function put(f) { sheetLocked = true; try { finish(f, await addToFolder(f, ids)); } catch (e) { fail(); } }
-  async function create() {
-    const n = cleanName(name.value);
+  async function create(text = name.value) {
+    const n = cleanName(text);
     if (!n) { toast('Give the folder a name.'); name.focus(); return; }
     sheetLocked = true;
     try { const f = await createFolder(n); finish(f, await addToFolder(f, ids)); } catch (e) { fail(); }
   }
   name.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); create(); } });
-  const rows = S.folders.map(f => {
-    const has = new Set(f.items), already = ids.filter(id => has.has(id)).length;
-    return h('div', { class: 'trow' }, h('button', { class: 'tmain', type: 'button', onclick: () => put(f) },
-      icon('folder', 18), h('span', { class: 'tname plain' }, f.name),
-      h('span', { class: 'tcount' }, already === ids.length ? 'already in' : already ? already + ' already in' : plural(f.items.length, 'file')), icon('chev', 16)));
-  });
+
+  // the list: rows are placed by number, and only the ones in view (plus a few spare) exist
+  const find = h('input', { class: 'ed-input', type: 'search', placeholder: 'Search folders by name or tag', autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', enterkeyhint: 'search', 'aria-label': 'Search folders' });
+  const note = h('p', { class: 'small fnote' }), none = h('div', { class: 'fnone' }), space = h('div', { class: 'fspace' });
+  const box = h('div', { class: 'flist', role: 'list', 'aria-label': 'Folders' }, space);
+  const maxH = Math.max(PICK_ROW * 3.5, Math.min(PICK_ROW * 6.5, Math.round(window.innerHeight * 0.42)));
+  const live = new Map(); // row number -> its button
+  let shown = S.folders, frame = 0;
+  const dropRow = row => { row._dead = true; clearTimeout(row._t); if (row._url) URL.revokeObjectURL(row._url); row.remove(); };
+  function makeRow(f, i) {
+    let already = 0;
+    for (const x of f.items) if (idSet.has(x)) already++;
+    const full = already === ids.length, first = f.items.length ? S.byId.get(f.items[0]) : null;
+    const pic = h('span', { class: 'fth' }, icon(first && first.kind === 'video' ? 'play' : 'folder', first ? 16 : 20));
+    const more = f.tags.length > 3 ? ' +' + (f.tags.length - 3) : '';
+    const sub = [full ? 'already in' : already ? already + ' already in' : plural(f.items.length, 'file'), f.tags.slice(0, 3).join(' · ') + more].filter(Boolean).join(' · ');
+    const row = h('button', { class: 'frow' + (full ? ' done' : ''), type: 'button', role: 'listitem', style: `top:${i * PICK_ROW}px`, 'aria-label': `${f.name}, ${full ? 'already in' : plural(f.items.length, 'file')}`, onclick: () => put(f) },
+      pic, h('span', { class: 'ftext' }, h('b', null, f.name), h('i', null, sub)));
+    row._dead = false; row._url = null;
+    if (first) row._t = setTimeout(async () => { // a moment's wait, so a fast scroll does not ask for pictures it will not show
+      const blob = await coverBlob(first);
+      if (row._dead || !blob) return;
+      row._url = URL.createObjectURL(blob);
+      pic.replaceChildren(h('img', { alt: '', decoding: 'async', draggable: 'false', src: row._url }));
+    }, 60);
+    return row;
+  }
+  function paint() {
+    frame = 0;
+    const view = box.clientHeight || maxH, top = box.scrollTop;
+    const a = Math.max(0, Math.floor(top / PICK_ROW) - 3), z = Math.min(shown.length, Math.ceil((top + view) / PICK_ROW) + 3);
+    for (const [i, row] of live) if (i < a || i >= z) { dropRow(row); live.delete(i); }
+    for (let i = a; i < z; i++) if (!live.has(i)) { const row = makeRow(shown[i], i); space.append(row); live.set(i, row); }
+  }
+  function refilter() {
+    const groups = parseQuery(find.value);
+    let hits = S.folders;
+    if (groups.length) {
+      hits = S.folders.filter(f => folderHit(f, groups));
+      const lead = groups.map(g => g[0]).find(t => !t.neg && !t.tagOnly); // names where a word starts with what was typed come first
+      if (lead) {
+        const head = [], rest = [];
+        for (const f of hits) { const n = f.name.toLowerCase(); (n.startsWith(lead.w) || n.includes(' ' + lead.w) ? head : rest).push(f); }
+        hits = head.concat(rest);
+      }
+    }
+    shown = hits;
+    for (const row of live.values()) dropRow(row);
+    live.clear();
+    box.scrollTop = 0;
+    space.style.height = shown.length * PICK_ROW + 'px';
+    box.style.height = Math.min(shown.length * PICK_ROW, maxH) + 'px';
+    box.hidden = !shown.length;
+    const typed = cleanName(find.value);
+    note.textContent = groups.length ? `${shown.length} of ${plural(total, 'folder')}` : plural(total, 'folder');
+    none.hidden = !!shown.length;
+    none.replaceChildren(...(shown.length ? [] : [h('p', { class: 'lede' }, 'No folder matches that.'), typed ? h('button', { class: 'btn', type: 'button', onclick: () => create(typed) }, `Create “${typed}” with these files`) : null]));
+    paint();
+  }
+  box.addEventListener('scroll', () => { if (!frame) frame = requestAnimationFrame(paint); }, { passive: true });
+  find.addEventListener('input', refilter);
+  find.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); find.blur(); } });
+
   openSheet(ids.length === 1 ? 'Add to folder' : `Add ${ids.length} files to a folder`, [
-    S.folders.length ? h('section', null, h('div', { class: 'tlist' }, rows)) : h('p', { class: 'lede' }, 'No folders yet. Name one to start it with these files.'),
-    h('section', null, h('div', { class: 'lab' }, 'Or start a new folder'), h('div', { class: 'ed-row' }, name, h('button', { class: 'ed-add', type: 'button', onclick: create }, 'Create'))),
+    total ? h('section', null, total > 8 ? h('div', { class: 'ed-row' }, find) : null, note, box, none) : h('p', { class: 'lede' }, 'No folders yet. Name one to start it with these files.'),
+    h('section', null, h('div', { class: 'lab' }, 'Or start a new folder'), h('div', { class: 'ed-row' }, name, h('button', { class: 'ed-add', type: 'button', onclick: () => create() }, 'Create'))),
     h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Cancel')),
   ]);
+  if (total) refilter();
+  sheetDone = () => { cancelAnimationFrame(frame); for (const row of live.values()) dropRow(row); live.clear(); };
 }
 
 function openFolderEdit(f) {
@@ -1053,11 +1132,13 @@ function confirmDeleteFolder(f) {
   ]);
 }
 /* In the viewer: the folders this file is in, and a way to put it in another. */
+let vfAll = null; // the file whose folder list has been opened out in full
 function renderViewerFolders(id) {
-  const mine = S.inF.has(id) ? S.folders.filter(f => f.items.includes(id)) : [];
+  const mine = S.inF.get(id) || [], cap = 8, cut = mine.length > cap && vfAll !== id;
   $('vFolders').replaceChildren(
     h('div', { class: 'lab' }, 'Folders'),
-    h('div', { class: 'ed-chips' }, mine.map(f => h('span', { class: 'fchip' }, icon('folder', 13), f.name)),
+    h('div', { class: 'ed-chips' }, (cut ? mine.slice(0, cap) : mine).map(f => h('span', { class: 'fchip' }, icon('folder', 13), f.name)),
+      cut ? h('button', { class: 'ed-add', type: 'button', onclick: () => { vfAll = id; renderViewerFolders(id); } }, `+${mine.length - cap} more`) : null,
       h('button', { class: 'ed-add', type: 'button', onclick: () => openFolderPicker([id]) }, mine.length ? 'Add to another' : 'Add to a folder')));
 }
 
@@ -1117,8 +1198,11 @@ function backupText() {
   const rows = S.items.filter(it => it.tags.length).map(it => JSON.stringify({ id: it.id, name: it.name, kind: it.kind, size: it.size, tags: it.tags }));
   const used = tagCounts(); // settings of tags no file has any more are not worth keeping
   const look = [...S.meta.values()].filter(m => used.has(m.name)).sort((a, b) => a.name.localeCompare(b.name)).map(m => JSON.stringify({ name: m.name, color: m.color, star: m.star, fav: m.fav }));
-  const fol = S.folders.map(f => JSON.stringify({ id: f.id, name: f.name, tags: f.tags, added: f.added, items: f.items.map(id => S.byId.get(id)).filter(Boolean).map(it => ({ id: it.id, name: it.name, kind: it.kind, size: it.size })) }));
-  const folders = fol.length ? '"folders": [\n' + fol.join(',\n') + '\n],\n' : ''; // folders with their files in order; left out when there are none, so older backups look the same
+  // A file in many folders is written once, in "files"; each folder lists its files as places in that list, in the folder's order. That keeps the backup small when there are thousands of folders.
+  const place = new Map(), table = [];
+  const placeOf = it => { let i = place.get(it.id); if (i == null) { i = table.length; place.set(it.id, i); table.push(JSON.stringify({ id: it.id, name: it.name, kind: it.kind, size: it.size })); } return i; };
+  const fol = S.folders.map(f => JSON.stringify({ id: f.id, name: f.name, tags: f.tags, added: f.added, items: f.items.map(id => S.byId.get(id)).filter(Boolean).map(placeOf) }));
+  const folders = fol.length ? '"files": [\n' + table.join(',\n') + '\n],\n"folders": [\n' + fol.join(',\n') + '\n],\n' : ''; // left out when there are no folders, so older backups look the same
   return { count: rows.length, looks: look.length, folders: fol.length, text: '{\n"app": "media-shelf",\n"format": 1,\n"saved": ' + JSON.stringify(new Date().toISOString()) + ',\n"tags": [\n' + look.join(',\n') + '\n],\n' + folders + '"items": [\n' + rows.join(',\n') + '\n]\n}\n' };
 }
 /* Opens the share sheet (Save to Files, Mail, ...) where the browser allows it, otherwise downloads the file. */
@@ -1160,10 +1244,12 @@ function readBackup(data) {
   const looks = [];
   for (const x of Array.isArray(data.tags) ? data.tags : []) { const m = normMeta(x); if (m) looks.push(m); } // older backups have no tag settings
   const folders = []; // and no folders
+  const files = Array.isArray(data.files) ? data.files : []; // newer backups: the files that folders hold, each written once
+  const fileOf = y => typeof y === 'number' ? files[y] : y; // a number is a place in that list; older backups spell each file out
   for (const x of Array.isArray(data.folders) ? data.folders : []) {
     if (!x || typeof x.name !== 'string') continue;
     const tags = [...new Set((Array.isArray(x.tags) ? x.tags : []).filter(t => typeof t === 'string').map(normTag).filter(Boolean))];
-    const items = (Array.isArray(x.items) ? x.items : []).filter(y => y && typeof y.name === 'string').map(y => ({ id: typeof y.id === 'string' ? y.id : '', name: y.name, kind: y.kind, size: Number(y.size) || 0 }));
+    const items = (Array.isArray(x.items) ? x.items : []).map(fileOf).filter(y => y && typeof y.name === 'string').map(y => ({ id: typeof y.id === 'string' ? y.id : '', name: y.name, kind: y.kind, size: Number(y.size) || 0 }));
     folders.push({ id: typeof x.id === 'string' ? x.id : '', name: cleanName(x.name) || 'Folder', tags, items, added: Number(x.added) || 0 });
   }
   return { saved: Date.parse(data.saved), rows, looks, folders };
@@ -1208,9 +1294,10 @@ function matchRows(rows, idx) {
 /* Folders are added back whole (their files in the saved order). A folder that already exists here (same id, or the same name) only gets its missing tags and files, at the end. */
 function planFolders(list) {
   const idx = { sig: group(S.items, it => it.name + '\n' + it.size), here: group(S.items, it => it.name) };
-  const plan = []; let missing = 0;
+  const plan = [], byName = new Map(); let missing = 0;
+  for (const f of S.folders) { const k = f.name.toLowerCase(); if (!byName.has(k)) byName.set(k, f); }
   for (const bf of list) {
-    const found = (bf.id && S.fById.get(bf.id)) || S.folders.find(f => f.name.toLowerCase() === bf.name.toLowerCase()) || null;
+    const found = (bf.id && S.fById.get(bf.id)) || byName.get(bf.name.toLowerCase()) || null;
     const files = [...new Set(matchRows(bf.items, idx).filter(Boolean).map(it => it.id))];
     missing += bf.items.length - files.length;
     if (!found) { plan.push({ folder: null, bf, files }); continue; }

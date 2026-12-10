@@ -243,6 +243,18 @@ button,input{font:inherit;color:inherit}
 .reordering .pos{display:grid}
 .tile.lift::after{content:"";position:absolute;inset:0;box-shadow:inset 0 0 0 4px var(--accent);pointer-events:none}
 .tile.lift img{transform:scale(.86)}
+/* the folder picker: a scrolling list that only holds the rows in view */
+.flist{position:relative;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;border-top:1px solid var(--line)}
+.fspace{position:relative;width:100%}
+.frow{position:absolute;left:0;right:0;height:60px;display:flex;align-items:center;gap:12px;padding:0 4px;border:0;border-bottom:1px solid var(--line);background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.frow.done{opacity:.55}
+.fth{flex:none;width:44px;height:44px;border-radius:8px;background:var(--sunk);display:grid;place-items:center;overflow:hidden;color:var(--muted)}
+.fth img{display:block;width:100%;height:100%;object-fit:cover}
+.ftext{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.ftext b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:500 15px var(--display)}
+.ftext i{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:400 12px var(--mono);font-style:normal;color:var(--muted)}
+.fnote{margin:8px 0 6px}
+.fnone .btn{width:100%}
 .tname.plain{text-transform:none;letter-spacing:0;font:500 15px var(--display)}
 .tmain>svg:first-child{color:var(--ink)}
 .v-folders{margin-top:14px}

@@ -55,6 +55,11 @@ number of folders, and files in folders still show in the main grid.
 
 - **Make one:** select files, tap **Folder**, and pick a folder or name a new one. Or turn on **Folders**
   in the *Show* row and tap **New folder**. Files go in at the end, in the order you tapped them.
+- **The folder list** (when you tap **Folder**) shows a small picture of each folder's first file, its
+  file count and its tags. With more than a few folders there is a search box that works like the main
+  one (words match the name or a tag, `#tag`, `-word`, `or`; names where a word starts with what you typed
+  come first). Only the rows on screen are drawn, so it stays quick with thousands of folders. If nothing
+  matches, you can create a folder with what you typed.
 - **Look at them:** the *Show* row picks what you see. **Loose files** = files in no folder, **In folders** =
   files in at least one folder, **Folders** = the folders themselves. Turn on any mix (none on = every
   file). Folder tags and names are searched like file tags and names; a folder's tags never count as
@@ -67,7 +72,8 @@ number of folders, and files in folders still show in the main grid.
   **To start** / **To end**.
 - Deleting a file takes it out of every folder. The tag backup includes folders (name, tags, files in
   order); restoring adds back folders that are missing and fills in missing files and tags in ones that
-  exist.
+  exist. A file in many folders is written once in the backup, so 5,000 folders with about 100,000
+  places in them make a file of about 1.3 MB. Backups from earlier versions still restore.
 
 ## Viewing and zooming
 Tap a photo to hide or show the bars (full screen); the Tags panel at the bottom folds away too.
@@ -82,6 +88,10 @@ select-all were timed on a fake library of 30,000 files with the CPU slowed 4x: 
 under half a second (tagging all 30,000 at once takes a few seconds). Files are added one at a
 time and each is saved as it goes, so closing the app mid-way keeps everything added so far.
 How much the phone lets the app keep is up to Safari; the Library screen shows what is used.
+
+Folders were timed too: 5,000 folders holding about 100,000 files between them, on 3,000 files with the CPU
+slowed 4x. The folder list opens in about a tenth of a second, searching it, adding files to a folder and
+restoring a backup all take well under a second.
 
 Adding videos only has to save them, so it is as fast as the phone can write the files. The preview
 picture, size and length of each video are made afterwards, one at a time in the background (the
