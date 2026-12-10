@@ -917,6 +917,8 @@ function loadAround(k) {
 }
 /* Exactly one slide may play: the current file once the strip has come to rest (null = none). */
 function setActive(id) {
+  const cur = vs.recs.get(id);
+  if (Z.img && !(cur && cur.el.contains(Z.img))) zReset();
   for (const r of vs.recs.values()) {
     const on = r.id === id;
     if (on === r.active) continue;
@@ -931,6 +933,7 @@ function setActive(id) {
 function buildTrack() {
   const list = S.viewList, i = list.indexOf(S.viewing);
   if (i < 0) return;
+  zReset();
   const want = list.slice(Math.max(0, i - WIN), i + WIN + 1);
   vs.order = want;
   vs.index = new Map(want.map((id, k) => [id, k]));
@@ -1019,7 +1022,116 @@ function setFull(on) {
 const isFull = () => $('viewer').classList.contains('full');
 $('vFull').addEventListener('click', () => setFull(true));
 $('vExit').addEventListener('click', () => setFull(false));
-track.addEventListener('click', e => { if (e.target.matches('.v-slide > img')) setFull(!isFull()); }); // photos and GIFs; videos keep their own tap controls
+
+/* ---------- zoom: pinch, double-tap, drag to look around. Photos and GIFs only (videos have their own controls). ----------
+   At normal size the strip scrolls natively, so swiping between files is unchanged. Once zoomed in, the photo's slide switches
+   touch-action off so a drag moves the photo instead; zoom back out (or move on with the arrows) to swipe to the next file. */
+const ZMAX = 8, ZTAP = 3;
+const Z = { img: null, slide: null, s: 1, x: 0, y: 0, ptrs: new Map(), g: null, dragT: 0 };
+function zImg() { // the photo on screen right now, if there is one
+  const r = vs.recs.get(S.viewing), img = r && r.el.firstElementChild;
+  return img && img.tagName === 'IMG' && img.parentNode === r.el ? img : null;
+}
+function zStart() { // tie the zoom state to the photo on screen
+  const img = zImg();
+  if (!img) return false;
+  if (Z.img !== img) { zReset(); Z.img = img; Z.slide = img.parentNode; }
+  return true;
+}
+function zApply(anim) {
+  const img = Z.img;
+  if (!img) return;
+  if (!img.isConnected) { Z.img = Z.slide = null; Z.s = 1; Z.x = Z.y = 0; Z.ptrs.clear(); Z.g = null; return; }
+  const bx = Math.max(0, (img.offsetWidth * Z.s - Z.slide.clientWidth) / 2), by = Math.max(0, (img.offsetHeight * Z.s - Z.slide.clientHeight) / 2);
+  Z.x = Math.max(-bx, Math.min(bx, Z.x)); Z.y = Math.max(-by, Math.min(by, Z.y));
+  img.style.transition = anim ? 'transform .2s ease-out' : '';
+  img.style.transform = Z.s === 1 && !Z.x && !Z.y ? '' : `translate(${Z.x}px,${Z.y}px) scale(${Z.s})`;
+  Z.slide.style.touchAction = Z.s > 1.001 ? 'none' : '';
+  if (anim) setTimeout(() => { img.style.transition = ''; }, 230);
+}
+function zReset(anim) {
+  const img = Z.img;
+  if (!img) return;
+  if (Z.s !== 1 || Z.x || Z.y) { Z.s = 1; Z.x = Z.y = 0; zApply(anim); }
+  Z.img = Z.slide = null; Z.ptrs.clear(); Z.g = null;
+}
+const zRel = (x, y) => { const r = Z.slide.getBoundingClientRect(); return [x - r.left - r.width / 2, y - r.top - r.height / 2]; };
+function zoomAt(cx, cy, s, anim) { // go to scale s, keeping the spot at screen point (cx, cy) where it is
+  if (!zStart()) return;
+  s = Math.max(1, Math.min(ZMAX, s));
+  if (s <= 1.001) { zReset(anim); return; }
+  const [rx, ry] = zRel(cx, cy), k = s / Z.s;
+  Z.x = rx - (rx - Z.x) * k; Z.y = ry - (ry - Z.y) * k; Z.s = s;
+  zApply(anim);
+}
+function gStart() { // a finger went down or up: start a pinch (two fingers) or a drag (one finger, zoomed in) from where things are now
+  const pts = [...Z.ptrs.values()];
+  if (pts.length >= 2) {
+    const [a, b] = pts, [cx, cy] = zRel((a.x + b.x) / 2, (a.y + b.y) / 2);
+    Z.g = { pinch: true, d0: Math.max(12, Math.hypot(a.x - b.x, a.y - b.y)), s0: Z.s, x0: Z.x, y0: Z.y, cx, cy };
+  } else if (pts.length === 1 && Z.s > 1.001) Z.g = { pinch: false, s0: Z.s, x0: Z.x, y0: Z.y, px: pts[0].x, py: pts[0].y };
+  else Z.g = null;
+}
+function gMove() {
+  const g = Z.g, pts = [...Z.ptrs.values()];
+  if (!g || !Z.img) return;
+  if (g.pinch && pts.length >= 2) {
+    const [a, b] = pts, s = Math.max(0.8, Math.min(ZMAX, g.s0 * Math.hypot(a.x - b.x, a.y - b.y) / g.d0)), k = s / g.s0;
+    const [cx, cy] = zRel((a.x + b.x) / 2, (a.y + b.y) / 2); // the spot that was between the fingers at the start stays between them
+    Z.s = s; Z.x = cx - (g.cx - g.x0) * k; Z.y = cy - (g.cy - g.y0) * k; Z.dragT = Date.now();
+  } else if (!g.pinch && pts.length === 1) {
+    Z.x = g.x0 + pts[0].x - g.px; Z.y = g.y0 + pts[0].y - g.py;
+    if (Math.hypot(pts[0].x - g.px, pts[0].y - g.py) > 4) Z.dragT = Date.now();
+  } else return;
+  zApply(false);
+}
+track.addEventListener('pointerdown', e => {
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  if (!e.target.matches || !e.target.matches('.v-slide > img') || !zStart() || e.target !== Z.img) return;
+  Z.ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  gStart();
+  if (e.pointerType === 'mouse' && Z.s > 1.001) { try { Z.img.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ } }
+});
+track.addEventListener('pointermove', e => {
+  const p = Z.ptrs.get(e.pointerId);
+  if (!p) return;
+  p.x = e.clientX; p.y = e.clientY;
+  gMove();
+});
+function zEnd(e) {
+  if (!Z.ptrs.delete(e.pointerId)) return;
+  if (Z.ptrs.size) { gStart(); return; }
+  Z.g = null;
+  if (!Z.img) return;
+  if (Z.s < 1.02) zReset(true); else { Z.s = Math.min(Z.s, ZMAX); zApply(true); }
+}
+track.addEventListener('pointerup', zEnd);
+track.addEventListener('pointercancel', zEnd);
+track.addEventListener('wheel', e => { // a trackpad pinch or ctrl + scroll on a computer
+  if (!(e.ctrlKey || e.metaKey) || !zStart()) return;
+  e.preventDefault();
+  zoomAt(e.clientX, e.clientY, Z.s * Math.exp(-e.deltaY * 0.01));
+}, { passive: false });
+function zoomKey(dir) {
+  if (!zStart()) return;
+  const r = Z.slide.getBoundingClientRect();
+  if (dir === 0) zReset(true); else zoomAt(r.left + r.width / 2, r.top + r.height / 2, dir > 0 ? Z.s * 1.5 : Z.s / 1.5, true);
+}
+
+/* One tap on a photo shows/hides the bars (after a moment, in case it is the first half of a double-tap); two taps zoom in or back out. */
+let tapT = 0, tapX = 0, tapY = 0, tapTimer = 0;
+track.addEventListener('click', e => {
+  if (!e.target.matches('.v-slide > img') || Date.now() - Z.dragT < 250) return;
+  const now = Date.now();
+  if (now - tapT < 320 && Math.hypot(e.clientX - tapX, e.clientY - tapY) < 40) {
+    clearTimeout(tapTimer); tapT = 0;
+    if (zStart()) { if (Z.s > 1.05) zReset(true); else zoomAt(e.clientX, e.clientY, ZTAP, true); }
+    return;
+  }
+  tapT = now; tapX = e.clientX; tapY = e.clientY;
+  clearTimeout(tapTimer);
+  tapTimer = setTimeout(() => { tapT = 0; setFull(!isFull()); requestAnimationFrame(() => zApply(false)); }, 300); // after the bars move, keep the zoomed photo inside its new frame
+});
 $('vFold').addEventListener('click', () => setFold(!$('vPanel').classList.contains('folded')));
 if (pref.get('fold', '0') === '1') { $('vPanel').classList.add('folded'); $('vFold').setAttribute('aria-expanded', 'false'); }
 function openViewer(id) {
@@ -1045,6 +1157,7 @@ function closeViewer() {
   for (const r of [...vs.recs.values()]) disposeRec(r);
   vs.order = []; vs.index = new Map(); vs.loaded.clear(); vs.goal = null; vs.touching = false;
   track.replaceChildren();
+  zReset();
   $('viewer').hidden = true;
   $('viewer').classList.remove('full');
   document.body.classList.remove('noscroll');
@@ -1440,6 +1553,9 @@ document.addEventListener('keydown', e => {
     if (e.key === 'ArrowLeft') navigate(-1);
     if (e.key === 'ArrowRight') navigate(1);
     if (e.key === 'f') setFull(!isFull());
+    if (e.key === '+' || e.key === '=') zoomKey(1);
+    if (e.key === '-') zoomKey(-1);
+    if (e.key === '0') zoomKey(0);
   }
 });
 

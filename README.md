@@ -49,6 +49,12 @@ Tag colors, stars and hearts are stored in a `tags` table in the phone's databas
 version 2; an older library upgrades in place without touching any files) and are included in
 the tag backup.
 
+## Viewing and zooming
+Tap a photo to hide or show the bars (full screen); the Tags panel at the bottom folds away too.
+To zoom, pinch with two fingers or double-tap a photo (double-tap again to zoom back out). While
+zoomed in, drag with one finger to look around; zoom back out to swipe to the next file. On a
+computer, use ctrl + scroll or the + / - / 0 keys. Videos keep their own controls.
+
 ## Big libraries
 The grid only draws the rows near the screen (the rest is empty space of the same height), so
 scrolling stays smooth however many files there are. Searching, tag filters, renaming a tag and
