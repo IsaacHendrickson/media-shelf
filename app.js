@@ -244,7 +244,7 @@ function normalize(x) {
   return {
     id: x.id, kind: x.kind || 'image', mime: x.mime || '', name: String(x.name || 'untitled'), size: x.size || 0,
     w: x.w || 0, h: x.h || 0, dur: x.dur || 0, tags: Array.isArray(x.tags) ? x.tags.map(String) : [],
-    added: x.added || 0, taken: x.taken || 0, thumb: !!x.thumb,
+    added: x.added || 0, taken: x.taken || 0, thumb: !!x.thumb, tf: x.tf || 0, // tf: how many times making a video's preview has failed
   };
 }
 
@@ -311,6 +311,7 @@ async function init() {
   render();
   installNote();
   refreshUsage();
+  if (S.mode === 'ready') healPreviews();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('./sw.js').catch(() => { /* works without offline support too */ });
 }
 
@@ -360,24 +361,32 @@ async function imageThumb(file) {
   }
   try { return { blob: await drawThumb(src, w, h), w, h, dur: 0 }; } finally { done(); }
 }
+/* A preview frame and the size and length of a video, from a hidden player. It never waits for the whole file:
+   it asks for the metadata, seeks a little way in, and draws the first frame that is ready. If the browser is
+   slow to produce a frame, a muted play() is tried to wake it. Gives up after 10 seconds with no preview. */
 function videoThumb(file) {
   return new Promise(resolve => {
     const url = URL.createObjectURL(file);
     const v = document.createElement('video');
     const out = { blob: null, w: 0, h: 0, dur: 0 };
-    let finished = false;
-    const finish = () => { if (finished) return; finished = true; clearTimeout(timer); URL.revokeObjectURL(url); v.removeAttribute('src'); try { v.load(); } catch (e) { /* ignore */ } resolve(out); };
-    const timer = setTimeout(finish, 12000);
-    v.muted = true; v.playsInline = true; v.preload = 'auto';
+    let finished = false, sought = false, kick = 0;
+    const finish = () => { if (finished) return; finished = true; clearTimeout(timer); clearTimeout(kick); URL.revokeObjectURL(url); try { v.pause(); } catch (e) { /* ignore */ } v.removeAttribute('src'); try { v.load(); } catch (e) { /* ignore */ } resolve(out); };
+    const timer = setTimeout(finish, 10000);
+    v.muted = true; v.playsInline = true; v.setAttribute('playsinline', ''); v.preload = 'metadata';
     v.addEventListener('error', finish);
-    v.addEventListener('loadeddata', () => {
-      out.w = v.videoWidth; out.h = v.videoHeight; out.dur = isFinite(v.duration) ? v.duration : 0;
-      try { v.currentTime = Math.min(0.5, (out.dur || 1) / 4); } catch (e) { finish(); }
-    }, { once: true });
-    v.addEventListener('seeked', async () => {
+    const grab = async () => { // the first moment a frame is really there
+      if (finished || !sought || v.readyState < 2 || !v.videoWidth) return;
+      finished = true; // no second grab while the picture is being drawn
       try { out.blob = await drawThumb(v, v.videoWidth, v.videoHeight); } catch (e) { /* keep going without a preview */ }
-      finish();
+      finished = false; finish();
+    };
+    v.addEventListener('loadedmetadata', () => {
+      out.w = v.videoWidth; out.h = v.videoHeight; out.dur = isFinite(v.duration) ? v.duration : 0;
+      sought = true;
+      try { v.currentTime = Math.min(0.5, (out.dur || 0) / 4); } catch (e) { /* the first frame will do */ }
+      kick = setTimeout(() => { if (!finished && v.readyState < 2) { const p = v.play(); if (p && p.catch) p.catch(() => {}); } }, 2500);
     }, { once: true });
+    for (const ev of ['seeked', 'loadeddata', 'canplay', 'timeupdate']) v.addEventListener(ev, grab);
     v.src = url;
   });
 }
@@ -386,7 +395,7 @@ async function addFile(file, tags, stamp) {
   const c = classify(file);
   if (!c.kind) throw Object.assign(new Error('format'), { code: 'format' });
   let t = { blob: null, w: 0, h: 0, dur: 0 };
-  try { t = c.kind === 'video' ? await videoThumb(file) : await imageThumb(file); } catch (e) { /* no preview; the grid shows a placeholder */ }
+  if (c.kind !== 'video') { try { t = await imageThumb(file); } catch (e) { /* no preview; the grid shows a placeholder */ } } // a video's preview is made after it is saved, so adding is only as slow as saving
   const id = newId();
   const blob = file.type === c.mime ? file : file.slice(0, file.size, c.mime);
   const item = { id, kind: c.kind, mime: c.mime, name: (file.name || 'untitled').slice(0, 160), size: file.size, w: t.w, h: t.h, dur: t.dur || 0, tags: tags.slice(), added: stamp, taken: file.lastModified || stamp, thumb: !!t.blob };
@@ -396,7 +405,66 @@ async function addFile(file, tags, stamp) {
     tr.objectStore('items').put(item);
   });
   S.items.push(item);
+  if (c.kind === 'video') queuePreviews([id]);
   return id;
+}
+
+/* ---------- video previews, made one at a time in the background ----------
+   Saving a video only has to write it; the preview frame, size and length are filled in afterwards (and retried at
+   startup for any video that is still missing one, up to twice, so a video this phone cannot decode is not tried forever). */
+const prev = { ids: [], busy: false, hold: 0, fails: 0 };
+const previewsLeft = () => prev.ids.length + (prev.busy ? 1 : 0);
+function queuePreviews(ids) {
+  for (const id of ids) if (!prev.ids.includes(id)) prev.ids.push(id);
+  if (!prev.hold) pumpPreviews();
+}
+async function pumpPreviews() {
+  if (prev.busy) return;
+  prev.busy = true;
+  try {
+    while (prev.ids.length && !prev.hold) {
+      renderCount();
+      const id = prev.ids.shift(), it = S.byId.get(id);
+      if (it && it.kind === 'video' && !it.thumb) {
+        if (await makePreview(it)) prev.fails = 0;
+        else if (++prev.fails >= 3) { prev.ids.length = 0; prev.fails = 0; } // three in a row: this phone probably cannot make them, so stop for now
+      }
+      await new Promise(r => setTimeout(r, 40)); // let the app breathe between videos
+    }
+  } finally { prev.busy = false; renderCount(); }
+}
+async function makePreview(it) {
+  let blob = null, t = { blob: null, w: 0, h: 0, dur: 0 };
+  try { blob = await dbGet('blobs', it.id); } catch (e) { return true; }
+  if (!blob) return true;
+  try { t = await videoThumb(blob); } catch (e) { /* counts as a failure below */ }
+  const patch = { w: t.w, h: t.h, dur: t.dur, thumb: !!t.blob };
+  let saved = false;
+  try {
+    await txDone(DB.transaction(['items', 'thumbs'], 'readwrite'), tr => {
+      const g = tr.objectStore('items').get(it.id);
+      g.onsuccess = () => { // change only these fields of what is stored now (tags may have changed meanwhile), and only if the file still exists
+        const row = g.result;
+        if (!row) return;
+        Object.assign(row, { w: t.w || row.w, h: t.h || row.h, dur: t.dur || row.dur, thumb: !!t.blob, tf: t.blob ? 0 : (row.tf || 0) + 1 });
+        tr.objectStore('items').put(row);
+        if (t.blob) tr.objectStore('thumbs').put(t.blob, it.id);
+        saved = true;
+      };
+    });
+  } catch (e) { return true; }
+  const cur = S.byId.get(it.id);
+  if (!saved || !cur) return true;
+  Object.assign(cur, { w: patch.w || cur.w, h: patch.h || cur.h, dur: patch.dur || cur.dur, thumb: patch.thumb, tf: patch.thumb ? 0 : (cur.tf || 0) + 1 });
+  const tile = tiles.get(cur.id); // the tile was drawn with a placeholder: let it be drawn again with the preview
+  if (tile) { io.unobserve(tile); thumbOut(tile); tiles.delete(cur.id); }
+  if (S.mode === 'ready') layoutGrid();
+  return patch.thumb;
+}
+const holdPreviews = on => { prev.hold += on ? 1 : -1; if (!prev.hold) pumpPreviews(); };
+function healPreviews() { // videos saved without a preview (the app was closed, or it failed once): try again
+  const need = S.items.filter(i => i.kind === 'video' && !i.thumb && (i.tf || 0) < 2).map(i => i.id);
+  if (need.length) setTimeout(() => queuePreviews(need), 2000);
 }
 
 function explain(e) {
@@ -495,11 +563,12 @@ async function runImport(files, skipped, tags, folderId) {
   for (const r of skipped) fails.append(h('li', null, h('b', null, r.f.name), ' was skipped: ' + r.c.problem + '.'));
   openSheet('Adding files', [line, h('div', { class: 'prog' }, fill), fails, h('div', { class: 'row' }, done)]);
   askPersist();
+  holdPreviews(true); // previews wait until everything is saved
   const base = Date.now();
   let ok = 0;
   const made = [];
   for (let i = 0; i < files.length; i++) {
-    line.textContent = `Adding ${i + 1} of ${files.length}: ${files[i].name}`;
+    line.textContent = `Adding ${i + 1} of ${files.length}: ${files[i].name} · ${fmtSize(files[i].size)}`;
     fill.style.width = Math.round(i / files.length * 100) + '%';
     try { made.push(await addFile(files[i], tags, base + files.length - i)); ok++; }
     catch (e) {
@@ -516,8 +585,11 @@ async function runImport(files, skipped, tags, folderId) {
     try { await addToFolder(into, made); line.textContent += ` They are in “${into.name}”.`; }
     catch (e) { fails.append(h('li', null, `The new files are on the shelf, but couldn't be put in “${into.name}”. Use Add from shelf.`)); }
   }
+  const vids = made.filter(id => (S.byId.get(id) || {}).kind === 'video').length;
+  if (vids) line.textContent += ` Previews for ${plural(vids, 'video')} are made in the background.`;
   done.hidden = false; sheetLocked = false;
   settle(); refreshUsage();
+  holdPreviews(false);
 }
 
 function openBulkTag() {
@@ -1570,9 +1642,17 @@ function render() {
   S.rail = railCounts(P);
   renderStatus(vis, P); renderFolderBar(); renderChips(P); renderSummary(); renderGrid(vis); renderSelbar(); renderStore(); renderSuggest();
 }
+function countLabel(P) {
+  const f = S.folder && S.fById.get(S.folder), left = previewsLeft();
+  if (S.mode !== 'ready') return '';
+  if (f) return plural(f.items.length, 'file');
+  if (S.adding) return plural(P.length, 'file');
+  return plural(S.items.length, 'item') + (left ? ' · ' + left + ' to preview' : S.folders.length ? ' · ' + plural(S.folders.length, 'folder') : '');
+}
+const renderCount = () => { $('count').textContent = countLabel(S.folder || S.adding ? pool() : S.items); };
 function renderStatus(vis, P) {
   const ready = S.mode === 'ready', f = S.folder && S.fById.get(S.folder);
-  $('count').textContent = !ready ? '' : f ? plural(f.items.length, 'file') : S.adding ? plural(P.length, 'file') : plural(S.items.length, 'item') + (S.folders.length ? ' · ' + plural(S.folders.length, 'folder') : '');
+  $('count').textContent = countLabel(P);
   const filtered = hasFilters() || (!S.folder && !S.adding && S.scope.size);
   $('hits').textContent = ready && filtered ? vis.length + '/' + P.length : '';
   $('clearQ').hidden = !S.q;

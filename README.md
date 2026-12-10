@@ -83,6 +83,11 @@ under half a second (tagging all 30,000 at once takes a few seconds). Files are 
 time and each is saved as it goes, so closing the app mid-way keeps everything added so far.
 How much the phone lets the app keep is up to Safari; the Library screen shows what is used.
 
+Adding videos only has to save them, so it is as fast as the phone can write the files. The preview
+picture, size and length of each video are made afterwards, one at a time in the background (the
+count at the top says how many are left). A video whose preview could not be made is tried again at
+the next launch, twice at most, so a file the phone cannot decode is not retried forever.
+
 ## Updating
 If you change any file, change `VERSION` in `sw.js` (for example `shelf-v2`) so phones
 fetch the new files.
