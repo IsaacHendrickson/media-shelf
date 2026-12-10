@@ -31,6 +31,9 @@ const ICONS = {
   star: '<path d="M12 3.4l2.6 5.5 6 .8-4.4 4.2 1.1 6-5.3-2.9-5.3 2.9 1.1-6L3.4 9.7l6-.8z"/>',
   heart: '<path d="M12 20.3S4 15.6 3 10.4C2.4 7.3 4.4 5 7 5c2 0 3.8 1.2 5 3.1C13.2 6.2 15 5 17 5c2.6 0 4.6 2.3 4 5.4-1 5.2-9 9.9-9 9.9z"/>',
   chev: '<path d="M9 5l7 7-7 7"/>',
+  back: '<path d="M15 5l-7 7 7 7"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
 };
 function icon(name, size = 20, filled = false) {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -63,7 +66,7 @@ function toast(msg) {
 }
 
 /* ---------- state ---------- */
-const S = { mode: 'connecting', items: [], byId: new Map(), meta: new Map(), q: '', type: 'all', tags: new Set(), anyTags: new Set(), notTags: new Set(), tagMode: 'all', untagged: false, select: false, picked: new Set(), viewing: null, viewList: [], usage: null, sort: 'added' };
+const S = { mode: 'connecting', items: [], byId: new Map(), folders: [], fById: new Map(), inF: new Map(), scope: new Set(), folder: null, adding: null, stack: [], reorder: false, lift: null, rail: new Map(), meta: new Map(), q: '', type: 'all', tags: new Set(), anyTags: new Set(), notTags: new Set(), tagMode: 'all', untagged: false, select: false, picked: new Set(), viewing: null, viewList: [], usage: null, sort: 'added' };
 let DB = null, viewerEd = null, viewerLast = null, sheetLast = null, sheetLocked = false, sheetAt = 0;
 const tiles = new Map();
 
@@ -72,12 +75,26 @@ const CMP = {
   taken: (a, b) => (b.taken || b.added) - (a.taken || a.added),
   name: (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }),
 };
-function resort() { S.items.sort(CMP[S.sort]); S.byId = new Map(S.items.map(i => [i.id, i])); }
-
-function tagCounts() {
+function resortFolders() { S.folders.sort(CMP[S.sort]); S.fById = new Map(S.folders.map(f => [f.id, f])); }
+function reindex() { // which files are in at least one folder (and in how many)
   const m = new Map();
-  for (const it of S.items) for (const t of it.tags) m.set(t, (m.get(t) || 0) + 1);
+  for (const f of S.folders) for (const id of f.items) m.set(id, (m.get(id) || 0) + 1);
+  S.inF = m;
+}
+function resort() { S.items.sort(CMP[S.sort]); S.byId = new Map(S.items.map(i => [i.id, i])); resortFolders(); reindex(); }
+
+/* Files and folders each have their own tags. kind = 'file' or 'folder' counts just those; no kind counts both. */
+function tagCounts(kind) {
+  const m = new Map();
+  if (kind !== 'folder') for (const it of S.items) for (const t of it.tags) m.set(t, (m.get(t) || 0) + 1);
+  if (kind !== 'file') for (const f of S.folders) for (const t of f.tags) m.set(t, (m.get(t) || 0) + 1);
   return m;
+}
+function useOf(tag) { // where a tag is used, in words
+  let files = 0, folders = 0;
+  for (const it of S.items) if (it.tags.includes(tag)) files++;
+  for (const f of S.folders) if (f.tags.includes(tag)) folders++;
+  return { files, folders, total: files + folders, text: [files && plural(files, 'file'), folders && plural(folders, 'folder')].filter(Boolean).join(' and ') };
 }
 const byCount = (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]);
 
@@ -135,10 +152,39 @@ function parseQuery(q) {
 }
 const termHit = (it, name, t) => (!t.tagOnly && name.includes(t.w)) || it.tags.some(g => g.includes(t.w));
 
-function visible() {
+/* What the filters start from: the files (or, in a folder, its files in the folder's own order). With the Loose files / In folders /
+   Folders buttons on, it is just the kinds picked: loose = in no folder, in folders = in at least one, folders = the folders themselves.
+   Folders come first. Never change the list this returns: when nothing narrows it, it is the library's own list. */
+const NONE = new Set();
+const scopeNow = () => (S.folder || S.adding) ? NONE : S.scope;
+function pool() {
+  const sc = scopeNow();
+  if (S.folder) {
+    const f = S.fById.get(S.folder), out = [];
+    if (f) for (const id of f.items) { const it = S.byId.get(id); if (it) out.push(it); }
+    return out;
+  }
+  const skip = S.adding && S.fById.get(S.adding) ? new Set(S.fById.get(S.adding).items) : null; // adding to a folder: files already in it are not offered
+  const wantFiles = !sc.size || sc.has('loose') || sc.has('in');
+  if (!sc.size && !skip) return S.items;
+  const out = sc.has('folder') ? S.folders.slice() : [];
+  if (wantFiles) for (const it of S.items) {
+    if (skip && skip.has(it.id)) continue;
+    if (sc.size && !(S.inF.has(it.id) ? sc.has('in') : sc.has('loose'))) continue;
+    out.push(it);
+  }
+  return out;
+}
+const typeOk = e => e.kind === 'folder' ? e.items.some(id => (S.byId.get(id) || {}).kind === S.type) : e.kind === S.type; // a folder counts if it holds one
+function railCounts(P) { // the tags in the pool and how many entries have each
+  const m = new Map();
+  for (const e of P) for (const t of e.tags) m.set(t, (m.get(t) || 0) + 1);
+  return m;
+}
+function visible(P = pool()) {
   const groups = parseQuery(S.q), any = [...S.anyTags], none = [...S.notTags];
-  return S.items.filter(it => {
-    if (S.type !== 'all' && it.kind !== S.type) return false;
+  return P.filter(it => {
+    if (S.type !== 'all' && !typeOk(it)) return false;
     if (S.untagged && it.tags.length) return false;
     for (const t of S.tags) if (!it.tags.includes(t)) return false;
     if (any.length && !any.some(t => it.tags.includes(t))) return false;
@@ -155,13 +201,14 @@ function visible() {
 function openDB() {
   return new Promise((resolve, reject) => {
     if (!window.indexedDB) { reject(new Error('no indexedDB')); return; }
-    const r = indexedDB.open('shelf', 2);
-    r.onupgradeneeded = () => { // version 1 had the first three stores; version 2 adds the tag settings. Nothing existing is touched.
+    const r = indexedDB.open('shelf', 3);
+    r.onupgradeneeded = () => { // version 1 had the first three stores; version 2 adds the tag settings, version 3 the folders. Nothing existing is touched.
       const d = r.result;
       if (!d.objectStoreNames.contains('items')) d.createObjectStore('items', { keyPath: 'id' }); // small records: name, tags, size, dates
       if (!d.objectStoreNames.contains('blobs')) d.createObjectStore('blobs');                    // the original files
       if (!d.objectStoreNames.contains('thumbs')) d.createObjectStore('thumbs');                  // small previews for the grid
       if (!d.objectStoreNames.contains('tags')) d.createObjectStore('tags', { keyPath: 'name' }); // per-tag color, star, favorite
+      if (!d.objectStoreNames.contains('folders')) d.createObjectStore('folders', { keyPath: 'id' }); // name, tags and the files inside, in order
     };
     r.onsuccess = () => { r.result.onversionchange = () => r.result.close(); resolve(r.result); };
     r.onerror = () => reject(r.error);
@@ -181,12 +228,16 @@ function txDone(t, fn) {
 }
 const plain = it => ({ ...it, tags: it.tags.slice() });
 const putItems = items => txDone(DB.transaction('items', 'readwrite'), t => { const s = t.objectStore('items'); for (const it of items) s.put(plain(it)); });
-/* Files and tag settings change together (a rename touches both), so they are saved in one go or not at all. */
-const tagTx = (items, metaPut = [], metaDel = []) => txDone(DB.transaction(['items', 'tags'], 'readwrite'), t => {
-  const si = t.objectStore('items'), st = t.objectStore('tags');
+const cleanName = s => String(s == null ? '' : s).replace(/\s+/g, ' ').trim().slice(0, 60);
+const plainF = f => ({ id: f.id, name: f.name, tags: f.tags.slice(), items: f.items.slice(), added: f.added });
+const putFolders = fs => txDone(DB.transaction('folders', 'readwrite'), t => { const s = t.objectStore('folders'); for (const f of fs) s.put(plainF(f)); });
+/* Files, folders and tag settings change together (a rename touches all three), so they are saved in one go or not at all. */
+const tagTx = (items, metaPut = [], metaDel = [], folders = []) => txDone(DB.transaction(['items', 'tags', 'folders'], 'readwrite'), t => {
+  const si = t.objectStore('items'), st = t.objectStore('tags'), sf = t.objectStore('folders');
   for (const it of items) si.put(plain(it));
   for (const m of metaPut) st.put(m);
   for (const n of metaDel) st.delete(n);
+  for (const f of folders) sf.put(plainF(f));
 });
 
 function normalize(x) {
@@ -195,6 +246,13 @@ function normalize(x) {
     w: x.w || 0, h: x.h || 0, dur: x.dur || 0, tags: Array.isArray(x.tags) ? x.tags.map(String) : [],
     added: x.added || 0, taken: x.taken || 0, thumb: !!x.thumb,
   };
+}
+
+function normalizeFolder(x) {
+  if (!x || typeof x.id !== 'string') return null;
+  const tags = [...new Set((Array.isArray(x.tags) ? x.tags : []).filter(t => typeof t === 'string').map(normTag).filter(Boolean))];
+  const items = [...new Set((Array.isArray(x.items) ? x.items : []).filter(i => typeof i === 'string'))];
+  return { id: x.id, kind: 'folder', name: cleanName(x.name) || 'Folder', tags, items, added: x.added || 0, taken: x.added || 0 };
 }
 
 async function setTags(id, tags) {
@@ -209,11 +267,13 @@ async function setTags(id, tags) {
 
 async function removeItems(ids) {
   for (let i = 0; i < ids.length; i += 40) {
-    const part = ids.slice(i, i + 40);
-    await txDone(DB.transaction(['items', 'blobs', 'thumbs'], 'readwrite'), t => {
+    const part = ids.slice(i, i + 40), gone = new Set(part);
+    const inside = S.folders.filter(f => f.items.some(id => gone.has(id))).map(f => ({ f, items: f.items.filter(id => !gone.has(id)) }));
+    await txDone(DB.transaction(['items', 'blobs', 'thumbs', 'folders'], 'readwrite'), t => {
       for (const id of part) { t.objectStore('items').delete(id); t.objectStore('blobs').delete(id); t.objectStore('thumbs').delete(id); }
+      for (const { f, items } of inside) t.objectStore('folders').put(plainF({ ...f, items }));
     });
-    const gone = new Set(part);
+    for (const { f, items } of inside) f.items = items;
     S.items = S.items.filter(it => !gone.has(it.id));
   }
   resort();
@@ -225,7 +285,9 @@ function settle() {
   const counts = tagCounts();
   for (const set of [S.tags, S.anyTags, S.notTags]) for (const t of [...set]) if (!counts.has(t)) set.delete(t);
   for (const id of [...S.picked]) if (!S.byId.has(id)) S.picked.delete(id);
-  for (const [id, t] of tiles) if (!S.byId.has(id)) { io.unobserve(t); thumbOut(t); tiles.delete(id); }
+  if (S.lift && !S.byId.has(S.lift)) S.lift = null;
+  for (const [id, t] of tiles) if (!S.byId.has(id) && !S.fById.has(id)) { io.unobserve(t); thumbOut(t); tiles.delete(id); }
+  if ((S.folder && !S.fById.has(S.folder)) || (S.adding && !S.fById.has(S.adding))) popView(); // the folder is gone: leave it
   render();
   if (S.viewing && !S.byId.has(S.viewing)) {
     const i = S.viewList.indexOf(S.viewing);
@@ -239,6 +301,9 @@ async function init() {
   try {
     DB = await openDB();
     S.items = (await dbAll('items')).map(normalize);
+    S.byId = new Map(S.items.map(i => [i.id, i]));
+    S.folders = (await dbAll('folders')).map(normalizeFolder).filter(Boolean);
+    for (const f of S.folders) f.items = f.items.filter(id => S.byId.has(id)); // a file that is gone is not in any folder
     S.meta = new Map((await dbAll('tags')).map(normMeta).filter(Boolean).map(m => [m.name, m]));
     resort();
     S.mode = 'ready';
@@ -331,6 +396,7 @@ async function addFile(file, tags, stamp) {
     tr.objectStore('items').put(item);
   });
   S.items.push(item);
+  return id;
 }
 
 function explain(e) {
@@ -340,7 +406,7 @@ function explain(e) {
 }
 
 /* ---------- tag editor (viewer and sheets) ---------- */
-function TagEditor({ tags = [], onChange = () => {}, placeholder = 'Add a tag', commitOnBlur = false }) {
+function TagEditor({ tags = [], onChange = () => {}, placeholder = 'Add a tag', commitOnBlur = false, kind = 'file' }) {
   let list = tags.slice();
   const chips = h('div', { class: 'ed-chips' });
   const input = h('input', { class: 'ed-input', type: 'text', placeholder, enterkeyhint: 'done', autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', maxlength: '40', 'aria-label': 'Add a tag' });
@@ -351,7 +417,7 @@ function TagEditor({ tags = [], onChange = () => {}, placeholder = 'Add a tag', 
       h('button', { class: 'x', type: 'button', 'aria-label': 'Remove tag ' + t, onclick: () => { list = list.filter(x => x !== t); paint(); onChange(list.slice()); } }, icon('close', 12)))));
     if (!list.length) chips.append(h('span', { class: 'hint' }, 'No tags yet'));
     const q = normTag(input.value);
-    const opts = [...tagCounts()].filter(([t]) => !list.includes(t) && (!q || t.includes(q))).sort(byRank).slice(0, 10); // favorites first
+    const opts = [...tagCounts(kind)].filter(([t]) => !list.includes(t) && (!q || t.includes(q))).sort(byRank).slice(0, 10); // favorites first; files and folders suggest their own tags
     sugg.replaceChildren(...opts.map(([t]) => h('button', { class: 'tag sug' + colorClass(t), style: colorStyle(t), type: 'button', onpointerdown: e => e.preventDefault(), onmousedown: e => e.preventDefault(), onclick: () => add(t) }, '+ ' + t, heart(t))));
   }
   function add(raw) {
@@ -407,18 +473,20 @@ function openImport(files) {
   for (const r of good) n[r.c.kind]++;
   const parts = [n.image && plural(n.image, 'photo'), n.gif && plural(n.gif, 'GIF'), n.video && plural(n.video, 'video')].filter(Boolean);
   const ed = TagEditor({ placeholder: 'Type a tag, press Enter' });
+  const into = S.folder ? S.fById.get(S.folder) : null; // added from inside a folder: the new files go in it too
   openSheet('Add to shelf', [
     h('p', { class: 'lede' }, parts.join(' · ')),
+    into ? h('p', { class: 'small' }, `They will also be put in the folder “${into.name}”.`) : null,
     bad.length ? h('p', { class: 'warn' }, `Skipping ${bad.length}: ` + bad.slice(0, 3).map(r => `${r.f.name} (${r.c.problem})`).join(', ') + (bad.length > 3 ? ' and more' : '')) : null,
     h('div', { class: 'lab' }, 'Tags for all of them'),
     ed.el,
     h('div', { class: 'row' },
       h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Cancel'),
-      h('button', { class: 'btn primary', type: 'button', onclick: () => { ed.commit(); runImport(good.map(r => r.f), bad, ed.getTags()); } }, 'Add ' + good.length)),
+      h('button', { class: 'btn primary', type: 'button', onclick: () => { ed.commit(); runImport(good.map(r => r.f), bad, ed.getTags(), into && into.id); } }, 'Add ' + good.length)),
   ]);
 }
 
-async function runImport(files, skipped, tags) {
+async function runImport(files, skipped, tags, folderId) {
   sheetLocked = true;
   const fill = h('i');
   const line = h('p', { class: 'lede' });
@@ -429,10 +497,11 @@ async function runImport(files, skipped, tags) {
   askPersist();
   const base = Date.now();
   let ok = 0;
+  const made = [];
   for (let i = 0; i < files.length; i++) {
     line.textContent = `Adding ${i + 1} of ${files.length}: ${files[i].name}`;
     fill.style.width = Math.round(i / files.length * 100) + '%';
-    try { await addFile(files[i], tags, base + files.length - i); ok++; }
+    try { made.push(await addFile(files[i], tags, base + files.length - i)); ok++; }
     catch (e) {
       fails.append(h('li', null, h('b', null, files[i].name), ' ' + explain(e)));
       if (e && e.name === 'QuotaExceededError') break;
@@ -441,8 +510,14 @@ async function runImport(files, skipped, tags) {
   }
   fill.style.width = '100%';
   line.textContent = ok === files.length ? `Added ${plural(ok, 'file')}.` : `Added ${ok} of ${files.length}.`;
+  resort();
+  const into = folderId && S.fById.get(folderId);
+  if (into && made.length) {
+    try { await addToFolder(into, made); line.textContent += ` They are in “${into.name}”.`; }
+    catch (e) { fails.append(h('li', null, `The new files are on the shelf, but couldn't be put in “${into.name}”. Use Add from shelf.`)); }
+  }
   done.hidden = false; sheetLocked = false;
-  resort(); settle(); refreshUsage();
+  settle(); refreshUsage();
 }
 
 function openBulkTag() {
@@ -527,25 +602,29 @@ async function renameTag(old, raw) {
   const keep = merging
     ? normMeta({ name: nn, color: a.color || b.color, star: a.star || b.star, fav: a.fav || b.fav })
     : (om ? { ...om, name: nn } : tm); // the look the new name ends up with
-  const changed = S.items.filter(it => it.tags.includes(old)).map(it => ({ it, next: [...new Set(it.tags.map(t => t === old ? nn : t))] }));
-  try { await tagTx(changed.map(c => ({ ...c.it, tags: c.next })), keep ? [keep] : [], [old]); }
+  const swap = tags => [...new Set(tags.map(t => t === old ? nn : t))];
+  const changed = S.items.filter(it => it.tags.includes(old)).map(it => ({ it, next: swap(it.tags) }));
+  const changedF = S.folders.filter(f => f.tags.includes(old)).map(f => ({ f, next: swap(f.tags) }));
+  try { await tagTx(changed.map(c => ({ ...c.it, tags: c.next })), keep ? [keep] : [], [old], changedF.map(c => ({ ...c.f, tags: c.next }))); }
   catch (e) { toast("Couldn't rename that on this phone."); return null; }
   for (const c of changed) c.it.tags = c.next;
+  for (const c of changedF) c.f.tags = c.next;
   S.meta.delete(old); if (keep) S.meta.set(nn, keep);
   for (const set of [S.tags, S.anyTags, S.notTags]) if (set.delete(old)) set.add(nn);
   settle();
   return nn;
 }
-/* Take a tag off every file. Returns how many files had it, or false if it could not be saved. */
+/* Take a tag off every file and folder. Returns how many had it, or false if it could not be saved. */
 async function deleteTag(tag) {
-  const hit = S.items.filter(it => it.tags.includes(tag));
-  try { await tagTx(hit.map(it => ({ ...it, tags: it.tags.filter(t => t !== tag) })), [], [tag]); }
+  const hit = S.items.filter(it => it.tags.includes(tag)), hitF = S.folders.filter(f => f.tags.includes(tag));
+  try { await tagTx(hit.map(it => ({ ...it, tags: it.tags.filter(t => t !== tag) })), [], [tag], hitF.map(f => ({ ...f, tags: f.tags.filter(t => t !== tag) }))); }
   catch (e) { toast("Couldn't delete that on this phone."); return false; }
   for (const it of hit) it.tags = it.tags.filter(t => t !== tag);
+  for (const f of hitF) f.tags = f.tags.filter(t => t !== tag);
   S.meta.delete(tag);
   for (const set of [S.tags, S.anyTags, S.notTags]) set.delete(tag);
   settle();
-  return hit.length;
+  return hit.length + hitF.length;
 }
 
 function openTags(filter = '') {
@@ -572,7 +651,7 @@ function openTags(filter = '') {
 }
 
 function openTagEditor(tag, fromList) {
-  const n = tagCounts().get(tag) || 0;
+  const use = useOf(tag), n = use.total;
   const m = S.meta.get(tag) || { color: '', star: false, fav: false };
   const input = h('input', { class: 'ed-input', type: 'text', value: tag, maxlength: '32', autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', enterkeyhint: 'done', 'aria-label': 'Tag name' });
   const rename = h('button', { class: 'btn', type: 'button', onclick: doRename }, 'Rename');
@@ -599,7 +678,7 @@ function openTagEditor(tag, fromList) {
     h('div', null, h('b', null, label), h('p', { class: 'small' }, desc)),
     h('button', { class: 'sw', type: 'button', role: 'switch', 'aria-checked': String(on), 'aria-label': label, onclick: async () => { await fn(); openTagEditor(tag, fromList); } }));
   openSheet('Edit tag', [
-    h('div', { class: 'tprev' }, h('span', { class: 'tag' + colorClass(tag), style: colorStyle(tag) }, tag), h('span', { class: 'small' }, n ? `On ${plural(n, 'file')}` : 'Not on any file right now')),
+    h('div', { class: 'tprev' }, h('span', { class: 'tag' + colorClass(tag), style: colorStyle(tag) }, tag), h('span', { class: 'small' }, n ? 'On ' + use.text : 'Not on any file right now')),
     h('section', null, h('div', { class: 'lab' }, 'Name'), h('div', { class: 'ed-row' }, input, rename)),
     h('section', null, h('div', { class: 'lab' }, 'Color'), colors),
     h('section', null,
@@ -612,7 +691,7 @@ function openTagEditor(tag, fromList) {
 }
 
 function confirmDeleteTag(tag, fromList) {
-  const n = tagCounts().get(tag) || 0;
+  const use = useOf(tag), n = use.total;
   const go = h('button', { class: 'btn danger', type: 'button', onclick: run }, 'Delete tag');
   async function run() {
     sheetLocked = true; go.disabled = true; go.textContent = 'Deleting…';
@@ -623,13 +702,13 @@ function confirmDeleteTag(tag, fromList) {
     if (fromList) openTags(); else closeSheet(true);
   }
   openSheet(`Delete “${tag}”?`, [
-    h('p', { class: 'lede' }, n ? `It will be taken off ${plural(n, 'file')}. The files stay on the shelf.` : 'No file has it right now. Its color, star and heart are forgotten.'),
+    h('p', { class: 'lede' }, n ? `It will be taken off ${use.text}. The ${use.folders ? 'files and folders' : 'files'} stay on the shelf.` : 'No file has it right now. Its color, star and heart are forgotten.'),
     h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => openTagEditor(tag, fromList) }, 'Cancel'), go),
   ]);
 }
 
 function confirmMerge(old, nn, fromList) {
-  const a = tagCounts().get(old) || 0, b = tagCounts().get(nn) || 0;
+  const a = useOf(old).text, b = useOf(nn).text;
   const go = h('button', { class: 'btn primary', type: 'button', onclick: run }, 'Merge');
   async function run() {
     sheetLocked = true; go.disabled = true; go.textContent = 'Merging…';
@@ -638,9 +717,276 @@ function confirmMerge(old, nn, fromList) {
     if (done) { toast(`Merged into “${done}”.`); openTagEditor(done, fromList); } else openTagEditor(old, fromList);
   }
   openSheet('Merge tags?', [
-    h('p', { class: 'lede' }, `“${nn}” is already a tag on ${plural(b, 'file')}. Merging renames “${old}” to “${nn}” on ${plural(a, 'file')}. A file that has both keeps just one.`),
+    h('p', { class: 'lede' }, `“${nn}” is already a tag on ${b}. Merging renames “${old}” to “${nn}” on ${a}. A file that has both keeps just one.`),
     h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => openTagEditor(old, fromList) }, 'Cancel'), go),
   ]);
+}
+
+/* ---------- folders ----------
+   A folder has a name, its own tags, and holds files in an order you choose. A file can be in any number of folders.
+   Files in folders still show in the main grid; the Folders button on the filter row shows the folders themselves. */
+function afterFolders() {
+  resortFolders(); reindex(); settle();
+  if (S.viewing) renderViewerFolders(S.viewing);
+}
+async function saveFolder(f, patch) { // write first, then change what is on screen: a failure changes nothing
+  await putFolders([{ ...f, ...patch }]);
+  Object.assign(f, patch);
+  afterFolders();
+}
+async function createFolder(name, tags = []) {
+  const now = Date.now();
+  const f = { id: newId(), kind: 'folder', name: cleanName(name) || 'Folder', tags: tags.slice(), items: [], added: now, taken: now };
+  await putFolders([f]);
+  S.folders.push(f);
+  afterFolders();
+  return f;
+}
+/* New files go to the end of the folder, in the order given. Returns how many were new to it. */
+async function addToFolder(f, ids) {
+  const have = new Set(f.items), add = [];
+  for (const id of ids) if (S.byId.has(id) && !have.has(id)) { have.add(id); add.push(id); }
+  if (!add.length) return 0;
+  await saveFolder(f, { items: f.items.concat(add) });
+  return add.length;
+}
+async function removeFromFolder(f, ids) {
+  const gone = new Set(ids), left = f.items.filter(id => !gone.has(id)), n = f.items.length - left.length;
+  if (n) await saveFolder(f, { items: left });
+  return n;
+}
+/* Put a file where another one is (to = that place in the folder). Returns whether anything moved. */
+async function moveInFolder(f, id, to) {
+  const from = f.items.indexOf(id);
+  if (from < 0 || to < 0 || to >= f.items.length || from === to) return false;
+  const items = f.items.slice();
+  items.splice(from, 1); items.splice(to, 0, id);
+  await saveFolder(f, { items });
+  return true;
+}
+const ARRANGE = {
+  name: ['A to Z', (a, b) => CMP.name(a, b)],
+  oldest: ['Oldest first', (a, b) => (a.taken || a.added) - (b.taken || b.added)],
+  newest: ['Newest first', (a, b) => (b.taken || b.added) - (a.taken || a.added)],
+  reverse: ['Reverse', null],
+};
+async function arrangeFolder(f, how) {
+  const files = f.items.map(id => S.byId.get(id)).filter(Boolean);
+  if (how === 'reverse') files.reverse(); else files.sort(ARRANGE[how][1]);
+  await saveFolder(f, { items: files.map(it => it.id) });
+}
+async function deleteFolder(f) {
+  await txDone(DB.transaction('folders', 'readwrite'), t => { t.objectStore('folders').delete(f.id); });
+  S.folders = S.folders.filter(x => x !== f);
+  afterFolders(); // settle() leaves the folder if it was open
+}
+
+/* Going into a folder (or into "add files to a folder") is a step forward: the search, filters and scroll place you left are put back on the way out. */
+const hasFilters = () => !!(S.q.trim() || S.type !== 'all' || S.tags.size || S.anyTags.size || S.notTags.size || S.untagged);
+function pushView() {
+  S.stack.push({ q: S.q, type: S.type, tags: new Set(S.tags), any: new Set(S.anyTags), none: new Set(S.notTags), mode: S.tagMode, untagged: S.untagged, scope: new Set(S.scope), folder: S.folder, adding: S.adding, y: window.scrollY });
+  S.q = ''; $('q').value = ''; S.type = 'all'; S.tags = new Set(); S.anyTags = new Set(); S.notTags = new Set(); S.untagged = false;
+  S.select = false; S.picked.clear(); S.reorder = false; S.lift = null;
+}
+function popView() {
+  const v = S.stack.pop();
+  S.select = false; S.picked.clear(); S.reorder = false; S.lift = null;
+  if (v) {
+    S.q = v.q; $('q').value = v.q; S.type = v.type; S.tags = v.tags; S.anyTags = v.any; S.notTags = v.none; S.tagMode = v.mode; S.untagged = v.untagged; S.scope = v.scope; S.folder = v.folder; S.adding = v.adding;
+    if (S.folder && !S.fById.has(S.folder)) S.folder = null;
+  } else { S.folder = null; S.adding = null; }
+  S.select = !!S.adding;
+  render();
+  if (v) { window.scrollTo(0, v.y); layoutGrid(); }
+}
+function openFolder(id) {
+  if (!S.fById.has(id)) return;
+  pushView();
+  S.folder = id;
+  window.scrollTo(0, 0);
+  render();
+}
+function beginAdding(id) {
+  if (!S.fById.has(id)) return;
+  pushView();
+  S.folder = null; S.adding = id; S.select = true;
+  window.scrollTo(0, 0);
+  render();
+}
+async function finishAdding() {
+  const f = S.fById.get(S.adding);
+  if (!f || !S.picked.size) return;
+  try {
+    const n = await addToFolder(f, [...S.picked]); // in the order they were tapped
+    popView();
+    toast(n ? `Added ${plural(n, 'file')} to “${f.name}”.` : 'Those are already in the folder.');
+  } catch (e) { toast("Couldn't save that on this phone."); }
+}
+
+/* Reordering: tap a file to pick it up, then tap the one whose place it should take (or use To start / To end). */
+function setReorder(on) {
+  S.reorder = on; S.lift = null;
+  if (on) { S.select = false; S.picked.clear(); }
+  render();
+}
+async function reorderTap(id) {
+  const f = S.fById.get(S.folder);
+  if (!f) return;
+  if (!S.lift || S.lift === id) { S.lift = S.lift === id ? null : id; render(); return; }
+  const from = S.lift, to = f.items.indexOf(id);
+  S.lift = null;
+  try { if (!(await moveInFolder(f, from, to))) render(); }
+  catch (e) { toast("Couldn't save the new order on this phone."); render(); }
+}
+async function liftTo(where) {
+  const f = S.fById.get(S.folder);
+  if (!f || !S.lift) return;
+  const id = S.lift;
+  S.lift = null;
+  try { if (!(await moveInFolder(f, id, where === 'start' ? 0 : f.items.length - 1))) render(); }
+  catch (e) { toast("Couldn't save the new order on this phone."); render(); }
+}
+
+/* The bar at the top of a folder, the tip while adding, and the New folder button while looking at the folder list. */
+function renderFolderBar() {
+  const f = S.folder ? S.fById.get(S.folder) : null, a = S.adding ? S.fById.get(S.adding) : null, box = $('fbar');
+  document.querySelector('.rail').classList.toggle('reordering', !!(f && S.reorder));
+  $('backBtn').hidden = !(f || a);
+  $('backBtn').setAttribute('aria-label', a ? 'Cancel adding' : 'Back');
+  $('mark').textContent = f ? f.name : a ? 'Add to ' + a.name : 'SHELF';
+  $('mark').classList.toggle('named', !!(f || a));
+  let parts = null;
+  if (S.mode !== 'ready') parts = null;
+  else if (f && S.reorder) parts = [h('p', { class: 'ftip' }, 'Reordering. Tap a file to pick it up, then tap the file whose place it should take.')];
+  else if (f) {
+    const canReorder = f.items.length > 1 && !hasFilters();
+    parts = [
+      f.tags.length ? h('div', { class: 'ftags' }, f.tags.map(t => h('span', { class: 'tag fixed' + colorClass(t), style: colorStyle(t) }, t, heart(t)))) : null,
+      h('div', { class: 'facts' },
+        h('button', { class: 'chip', type: 'button', onclick: () => openFolderEdit(f) }, 'Edit folder'),
+        h('button', { class: 'chip', type: 'button', onclick: () => beginAdding(f.id) }, icon('plus', 14), 'Add from shelf'),
+        h('button', { class: 'chip', type: 'button', disabled: !canReorder, 'aria-label': hasFilters() ? 'Reorder (clear the search first)' : 'Reorder', onclick: () => setReorder(true) }, 'Reorder')),
+    ];
+  } else if (a) parts = [h('p', { class: 'ftip' }, 'Tap the files to add. They go at the end of the folder, in the order you tap them.')];
+  else if (S.scope.has('folder')) parts = [h('div', { class: 'facts' }, h('button', { class: 'chip', type: 'button', onclick: () => openNewFolder(true) }, icon('plus', 14), 'New folder'))];
+  if (!parts) { box.hidden = true; box.replaceChildren(); return; }
+  box.replaceChildren(...parts.filter(Boolean));
+  box.hidden = false;
+}
+
+function openNewFolder(openAfter) {
+  const name = h('input', { class: 'ed-input', type: 'text', placeholder: 'Folder name', maxlength: '60', autocomplete: 'off', autocapitalize: 'sentences', enterkeyhint: 'done', 'aria-label': 'Folder name' });
+  const ed = TagEditor({ kind: 'folder', placeholder: 'Type a tag, press Enter' });
+  const go = h('button', { class: 'btn primary', type: 'button', onclick: run }, 'Create');
+  async function run() {
+    const n = cleanName(name.value);
+    if (!n) { toast('Give the folder a name.'); name.focus(); return; }
+    ed.commit();
+    go.disabled = true; sheetLocked = true;
+    try {
+      const f = await createFolder(n, ed.getTags());
+      sheetLocked = false; closeSheet(true);
+      toast(`Created “${f.name}”.`);
+      if (openAfter) openFolder(f.id);
+    } catch (e) { sheetLocked = false; go.disabled = false; toast("Couldn't save that on this phone."); }
+  }
+  name.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); run(); } });
+  openSheet('New folder', [
+    h('section', null, h('div', { class: 'lab' }, 'Name'), name),
+    h('section', null, h('div', { class: 'lab' }, 'Tags for the folder'), ed.el),
+    h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Cancel'), go),
+  ]);
+}
+
+/* Put files in a folder you pick, or in a new one. A file can be in as many folders as you like. */
+function openFolderPicker(ids) {
+  ids = ids.filter(id => S.byId.has(id));
+  if (!ids.length) return;
+  const name = h('input', { class: 'ed-input', type: 'text', placeholder: 'New folder name', maxlength: '60', autocomplete: 'off', autocapitalize: 'sentences', enterkeyhint: 'done', 'aria-label': 'New folder name' });
+  const finish = (f, n) => {
+    sheetLocked = false; closeSheet(true);
+    toast(n ? `Added ${plural(n, 'file')} to “${f.name}”.` : `Already in “${f.name}”.`);
+    if (S.select) setSelect(false);
+  };
+  const fail = () => { sheetLocked = false; toast("Couldn't save that on this phone."); };
+  async function put(f) { sheetLocked = true; try { finish(f, await addToFolder(f, ids)); } catch (e) { fail(); } }
+  async function create() {
+    const n = cleanName(name.value);
+    if (!n) { toast('Give the folder a name.'); name.focus(); return; }
+    sheetLocked = true;
+    try { const f = await createFolder(n); finish(f, await addToFolder(f, ids)); } catch (e) { fail(); }
+  }
+  name.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); create(); } });
+  const rows = S.folders.map(f => {
+    const has = new Set(f.items), already = ids.filter(id => has.has(id)).length;
+    return h('div', { class: 'trow' }, h('button', { class: 'tmain', type: 'button', onclick: () => put(f) },
+      icon('folder', 18), h('span', { class: 'tname plain' }, f.name),
+      h('span', { class: 'tcount' }, already === ids.length ? 'already in' : already ? already + ' already in' : plural(f.items.length, 'file')), icon('chev', 16)));
+  });
+  openSheet(ids.length === 1 ? 'Add to folder' : `Add ${ids.length} files to a folder`, [
+    S.folders.length ? h('section', null, h('div', { class: 'tlist' }, rows)) : h('p', { class: 'lede' }, 'No folders yet. Name one to start it with these files.'),
+    h('section', null, h('div', { class: 'lab' }, 'Or start a new folder'), h('div', { class: 'ed-row' }, name, h('button', { class: 'ed-add', type: 'button', onclick: create }, 'Create'))),
+    h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Cancel')),
+  ]);
+}
+
+function openFolderEdit(f) {
+  const name = h('input', { class: 'ed-input', type: 'text', value: f.name, maxlength: '60', autocomplete: 'off', autocapitalize: 'sentences', enterkeyhint: 'done', 'aria-label': 'Folder name' });
+  const rename = h('button', { class: 'btn', type: 'button', onclick: doRename }, 'Rename');
+  const sync = () => { const v = cleanName(name.value); rename.disabled = !v || v === f.name; };
+  name.addEventListener('input', sync);
+  name.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); if (!rename.disabled) doRename(); } });
+  sync();
+  async function doRename() {
+    const v = cleanName(name.value);
+    if (!v || v === f.name) return;
+    try { await saveFolder(f, { name: v }); toast(`Renamed to “${v}”.`); openFolderEdit(f); } catch (e) { toast("Couldn't save that on this phone."); }
+  }
+  const ed = TagEditor({
+    kind: 'folder', tags: f.tags, commitOnBlur: true, placeholder: 'Add a tag',
+    onChange: async tags => {
+      try { await saveFolder(f, { tags }); } catch (e) { toast("Couldn't save tags on this phone."); ed.setTags(f.tags); }
+    },
+  });
+  const arrange = Object.entries(ARRANGE).map(([how, [label]]) => h('button', { class: 'chip', type: 'button', disabled: f.items.length < 2, onclick: () => confirmArrange(f, how, label) }, label));
+  openSheet('Edit folder', [
+    h('section', null, h('div', { class: 'lab' }, 'Name'), h('div', { class: 'ed-row' }, name, rename)),
+    h('section', null, h('div', { class: 'lab' }, 'Tags on the folder'), ed.el, h('p', { class: 'small' }, "A folder's tags find the folder. The files inside keep tags of their own.")),
+    h('section', null, h('div', { class: 'lab' }, 'Put the files in order'), h('div', { class: 'opts' }, arrange), h('p', { class: 'small' }, 'Or use Reorder on the folder to move files one at a time.')),
+    h('div', { class: 'row' }, h('button', { class: 'btn danger-o', type: 'button', onclick: () => confirmDeleteFolder(f) }, 'Delete folder'), h('button', { class: 'btn primary', type: 'button', onclick: () => { ed.commit(); closeSheet(); } }, 'Done')),
+  ]);
+}
+function confirmArrange(f, how, label) {
+  const go = h('button', { class: 'btn primary', type: 'button', onclick: run }, label);
+  async function run() {
+    sheetLocked = true; go.disabled = true;
+    try { await arrangeFolder(f, how); sheetLocked = false; closeSheet(true); toast('Rearranged.'); }
+    catch (e) { sheetLocked = false; closeSheet(true); toast("Couldn't save the new order on this phone."); }
+  }
+  openSheet('Rearrange the files?', [
+    h('p', { class: 'lede' }, `This puts the ${plural(f.items.length, 'file')} in “${f.name}” in a new order (${label.toLowerCase()}) and replaces the order they are in now.`),
+    h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => openFolderEdit(f) }, 'Cancel'), go),
+  ]);
+}
+function confirmDeleteFolder(f) {
+  const go = h('button', { class: 'btn danger', type: 'button', onclick: run }, 'Delete folder');
+  async function run() {
+    sheetLocked = true; go.disabled = true; go.textContent = 'Deleting…';
+    try { const n = f.items.length, nm = f.name; await deleteFolder(f); sheetLocked = false; closeSheet(true); toast(`Deleted “${nm}”.${n ? ' Its files are still on the shelf.' : ''}`); }
+    catch (e) { sheetLocked = false; openFolderEdit(f); toast("Couldn't delete that on this phone."); }
+  }
+  openSheet(`Delete “${f.name}”?`, [
+    h('p', { class: 'lede' }, f.items.length ? `The folder, its tags and its order are removed. The ${plural(f.items.length, 'file')} in it stay on the shelf.` : 'The folder and its tags are removed.'),
+    h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => openFolderEdit(f) }, 'Cancel'), go),
+  ]);
+}
+/* In the viewer: the folders this file is in, and a way to put it in another. */
+function renderViewerFolders(id) {
+  const mine = S.inF.has(id) ? S.folders.filter(f => f.items.includes(id)) : [];
+  $('vFolders').replaceChildren(
+    h('div', { class: 'lab' }, 'Folders'),
+    h('div', { class: 'ed-chips' }, mine.map(f => h('span', { class: 'fchip' }, icon('folder', 13), f.name)),
+      h('button', { class: 'ed-add', type: 'button', onclick: () => openFolderPicker([id]) }, mine.length ? 'Add to another' : 'Add to a folder')));
 }
 
 async function openInfo() {
@@ -655,7 +1001,7 @@ async function openInfo() {
     h('section', null,
       h('div', { class: 'lab' }, 'On this phone'),
       u ? [meter, h('p', { class: 'small' }, `${fmtSize(libBytes())} of files saved. The browser lets Shelf grow to about ${fmtSize(u.quota)}, depending on free space.`)] : h('p', { class: 'small' }, 'Storage figures are not available here.'),
-      h('p', { class: 'small' }, `${plural(S.items.length, 'item')} · ${plural(tagCounts().size, 'tag')}`)),
+      h('p', { class: 'small' }, [plural(S.items.length, 'item'), S.folders.length ? plural(S.folders.length, 'folder') : '', plural(tagCounts().size, 'tag')].filter(Boolean).join(' · '))),
     h('section', null,
       h('div', { class: 'lab' }, 'Protection from automatic cleanup'),
       h('p', { class: 'small' }, persisted === true
@@ -670,8 +1016,8 @@ async function openInfo() {
       h('button', { class: 'btn', type: 'button', onclick: () => openTags() }, 'Manage tags')),
     h('section', null,
       h('div', { class: 'lab' }, 'Tag backup'),
-      h('p', { class: 'small' }, 'Save a small file with your file names, tags, and each tag\'s color, star and heart (no photos in it). If the phone ever clears this app, add your files again, then restore the tags from it. Save it to Files or email it to yourself.'),
-      h('p', { class: 'small' }, lastBackup() ? `Last saved ${fmtDate(lastBackup().at)}: ${plural(lastBackup().items, 'tagged item')}.` : 'Not saved yet.'),
+      h('p', { class: 'small' }, 'Save a small file with your file names, tags, folders (with their order and tags), and each tag\'s color, star and heart (no photos in it). If the phone ever clears this app, add your files again, then restore the tags from it. Save it to Files or email it to yourself.'),
+      h('p', { class: 'small' }, lastBackup() ? `Last saved ${fmtDate(lastBackup().at)}: ${plural(lastBackup().items, 'tagged item')}${lastBackup().folders ? ' and ' + plural(lastBackup().folders, 'folder') : ''}.` : 'Not saved yet.'),
       h('div', { class: 'opts' },
         h('button', { class: 'btn', type: 'button', onclick: saveTagBackup }, 'Save tag backup'),
         h('button', { class: 'btn', type: 'button', onclick: () => $('tagfile').click() }, 'Restore tags'))),
@@ -689,7 +1035,7 @@ async function openInfo() {
 
 /* ---------- tag backup: a small text file of file names and tags (no photos) ---------- */
 function lastBackup() {
-  try { const b = JSON.parse(pref.get('backup', 'null')); return b && b.at ? { at: Number(b.at), items: Number(b.items) || 0 } : null; } catch (e) { return null; }
+  try { const b = JSON.parse(pref.get('backup', 'null')); return b && b.at ? { at: Number(b.at), items: Number(b.items) || 0, folders: Number(b.folders) || 0 } : null; } catch (e) { return null; }
 }
 function backupName() {
   const d = new Date();
@@ -699,7 +1045,9 @@ function backupText() {
   const rows = S.items.filter(it => it.tags.length).map(it => JSON.stringify({ id: it.id, name: it.name, kind: it.kind, size: it.size, tags: it.tags }));
   const used = tagCounts(); // settings of tags no file has any more are not worth keeping
   const look = [...S.meta.values()].filter(m => used.has(m.name)).sort((a, b) => a.name.localeCompare(b.name)).map(m => JSON.stringify({ name: m.name, color: m.color, star: m.star, fav: m.fav }));
-  return { count: rows.length, looks: look.length, text: '{\n"app": "media-shelf",\n"format": 1,\n"saved": ' + JSON.stringify(new Date().toISOString()) + ',\n"tags": [\n' + look.join(',\n') + '\n],\n"items": [\n' + rows.join(',\n') + '\n]\n}\n' };
+  const fol = S.folders.map(f => JSON.stringify({ id: f.id, name: f.name, tags: f.tags, added: f.added, items: f.items.map(id => S.byId.get(id)).filter(Boolean).map(it => ({ id: it.id, name: it.name, kind: it.kind, size: it.size })) }));
+  const folders = fol.length ? '"folders": [\n' + fol.join(',\n') + '\n],\n' : ''; // folders with their files in order; left out when there are none, so older backups look the same
+  return { count: rows.length, looks: look.length, folders: fol.length, text: '{\n"app": "media-shelf",\n"format": 1,\n"saved": ' + JSON.stringify(new Date().toISOString()) + ',\n"tags": [\n' + look.join(',\n') + '\n],\n' + folders + '"items": [\n' + rows.join(',\n') + '\n]\n}\n' };
 }
 /* Opens the share sheet (Save to Files, Mail, ...) where the browser allows it, otherwise downloads the file. */
 async function saveTextFile(name, text) {
@@ -720,11 +1068,11 @@ async function saveTextFile(name, text) {
   return 'downloaded';
 }
 async function saveTagBackup() {
-  const { count, looks, text } = backupText();
-  if (!count && !looks) { toast('No tags to save yet.'); return; }
+  const { count, looks, folders, text } = backupText();
+  if (!count && !looks && !folders) { toast('No tags or folders to save yet.'); return; }
   const how = await saveTextFile(backupName(), text);
   if (how === 'cancelled') return;
-  pref.set('backup', JSON.stringify({ at: Date.now(), items: count }));
+  pref.set('backup', JSON.stringify({ at: Date.now(), items: count, folders }));
   toast(how === 'downloaded' ? 'Tag backup downloaded.' : 'Tag backup shared.');
   if (!$('scrim').hidden && !sheetLocked) openInfo();
 }
@@ -739,7 +1087,14 @@ function readBackup(data) {
   }
   const looks = [];
   for (const x of Array.isArray(data.tags) ? data.tags : []) { const m = normMeta(x); if (m) looks.push(m); } // older backups have no tag settings
-  return { saved: Date.parse(data.saved), rows, looks };
+  const folders = []; // and no folders
+  for (const x of Array.isArray(data.folders) ? data.folders : []) {
+    if (!x || typeof x.name !== 'string') continue;
+    const tags = [...new Set((Array.isArray(x.tags) ? x.tags : []).filter(t => typeof t === 'string').map(normTag).filter(Boolean))];
+    const items = (Array.isArray(x.items) ? x.items : []).filter(y => y && typeof y.name === 'string').map(y => ({ id: typeof y.id === 'string' ? y.id : '', name: y.name, kind: y.kind, size: Number(y.size) || 0 }));
+    folders.push({ id: typeof x.id === 'string' ? x.id : '', name: cleanName(x.name) || 'Folder', tags, items, added: Number(x.added) || 0 });
+  }
+  return { saved: Date.parse(data.saved), rows, looks, folders };
 }
 const group = (list, key) => { const m = new Map(); for (const x of list) { const k = key(x); if (m.has(k)) m.get(k).push(x); else m.set(k, [x]); } return m; };
 /* Work out which backed-up tags belong on which files here. Tags are only ever added, never removed. */
@@ -762,37 +1117,73 @@ function planRestore(rows) {
   return { matched: pairs.length, updates, missing };
 }
 /* Colors, stars and hearts from a backup go to tags on this shelf (after the restore) that have no settings yet. Settings made here are never overwritten. */
-function planLooks(looks, updates) {
+function planLooks(looks, updates, fplan = []) {
   const after = new Set(tagCounts().keys());
   for (const u of updates) for (const t of u.next) after.add(t);
+  for (const p of fplan) for (const t of p.bf ? p.bf.tags : p.addTags) after.add(t);
   return looks.filter(m => after.has(m.name) && !S.meta.has(m.name));
+}
+/* Match a folder's files in a backup to files on this shelf: the same item, then the same name and size, then a name that is unique on both sides. */
+function matchRows(rows, idx) {
+  const used = new Set(), out = rows.map(() => null);
+  const claim = (i, it) => { used.add(it.id); out[i] = it; };
+  rows.forEach((r, i) => { const it = r.id ? S.byId.get(r.id) : null; if (it && !used.has(it.id)) claim(i, it); });
+  rows.forEach((r, i) => { if (out[i]) return; const it = (idx.sig.get(r.name + '\n' + r.size) || []).find(x => !used.has(x.id)); if (it) claim(i, it); });
+  const left = group(rows.filter((r, i) => !out[i]), r => r.name);
+  rows.forEach((r, i) => { if (out[i]) return; const a = idx.here.get(r.name); if (a && a.length === 1 && left.get(r.name).length === 1 && a[0].kind === r.kind && !used.has(a[0].id)) claim(i, a[0]); });
+  return out;
+}
+/* Folders are added back whole (their files in the saved order). A folder that already exists here (same id, or the same name) only gets its missing tags and files, at the end. */
+function planFolders(list) {
+  const idx = { sig: group(S.items, it => it.name + '\n' + it.size), here: group(S.items, it => it.name) };
+  const plan = []; let missing = 0;
+  for (const bf of list) {
+    const found = (bf.id && S.fById.get(bf.id)) || S.folders.find(f => f.name.toLowerCase() === bf.name.toLowerCase()) || null;
+    const files = [...new Set(matchRows(bf.items, idx).filter(Boolean).map(it => it.id))];
+    missing += bf.items.length - files.length;
+    if (!found) { plan.push({ folder: null, bf, files }); continue; }
+    const have = new Set(found.items), addFiles = files.filter(id => !have.has(id)), addTags = bf.tags.filter(t => !found.tags.includes(t));
+    if (addFiles.length || addTags.length) plan.push({ folder: found, bf, files: addFiles, addFiles, addTags });
+  }
+  return { plan, missing };
 }
 async function onBackupFile(file) {
   if (!file) return;
   let parsed = null;
   try { if (file.size <= 20 * 1048576) parsed = readBackup(JSON.parse(await file.text())); } catch (e) { parsed = null; }
   if (!parsed) { toast("That file isn't a Shelf tag backup."); return; }
-  if (!parsed.rows.length && !parsed.looks.length) { toast('That backup has no tags in it.'); return; }
-  const plan = planRestore(parsed.rows);
-  const looks = planLooks(parsed.looks, plan.updates), work = plan.updates.length || looks.length;
+  if (!parsed.rows.length && !parsed.looks.length && !parsed.folders.length) { toast('That backup has no tags in it.'); return; }
+  const plan = planRestore(parsed.rows), fp = planFolders(parsed.folders);
+  const looks = planLooks(parsed.looks, plan.updates, fp.plan), work = plan.updates.length || looks.length || fp.plan.length;
+  const newF = fp.plan.filter(p => !p.folder), oldF = fp.plan.filter(p => p.folder);
   const go = h('button', { class: 'btn primary', type: 'button', onclick: apply }, 'Restore');
   async function apply() {
     sheetLocked = true; go.disabled = true; go.textContent = 'Saving…';
     try {
-      await tagTx(plan.updates.map(u => ({ ...u.it, tags: u.next })), looks, []);
+      const now = Date.now();
+      const made = newF.map(p => ({ id: p.bf.id && !S.fById.has(p.bf.id) ? p.bf.id : newId(), kind: 'folder', name: p.bf.name, tags: p.bf.tags.slice(), items: p.files.slice(), added: p.bf.added || now, taken: p.bf.added || now }));
+      const grown = oldF.map(p => ({ f: p.folder, tags: [...p.folder.tags, ...p.addTags], items: [...p.folder.items, ...p.addFiles] }));
+      await tagTx(plan.updates.map(u => ({ ...u.it, tags: u.next })), looks, [], [...made, ...grown.map(g => ({ ...g.f, tags: g.tags, items: g.items }))]);
       for (const u of plan.updates) u.it.tags = u.next;
       for (const m of looks) S.meta.set(m.name, m);
-      toast(plan.updates.length ? `Restored tags on ${plural(plan.updates.length, 'file')}.` : `Restored the look of ${plural(looks.length, 'tag')}.`);
+      for (const g of grown) { g.f.tags = g.tags; g.f.items = g.items; }
+      S.folders.push(...made);
+      resortFolders(); reindex();
+      toast(plan.updates.length ? `Restored tags on ${plural(plan.updates.length, 'file')}.` : fp.plan.length ? `Restored ${plural(fp.plan.length, 'folder')}.` : `Restored the look of ${plural(looks.length, 'tag')}.`);
     } catch (e) { toast("Couldn't save tags on this phone."); }
     sheetLocked = false; closeSheet(true); settle();
   }
   const when = isNaN(parsed.saved) ? '' : ' from ' + fmtDate(parsed.saved);
   openSheet('Restore tags', [
-    h('p', { class: 'lede' }, `This backup${when} has tags for ${plural(parsed.rows.length, 'file')}${parsed.looks.length ? ` and settings for ${plural(parsed.looks.length, 'tag')}` : ''}.`),
+    h('p', { class: 'lede' }, `This backup${when} has tags for ${plural(parsed.rows.length, 'file')}${parsed.looks.length ? ` and settings for ${plural(parsed.looks.length, 'tag')}` : ''}${parsed.folders.length ? `, and ${plural(parsed.folders.length, 'folder')}` : ''}.`),
     parsed.rows.length ? h('p', { class: 'small' }, plan.updates.length
       ? `${plural(plan.matched, 'file')} on this shelf match by name, and ${plural(plan.updates.length, 'file')} would get new tags. No tags are removed.`
       : plan.matched ? 'Every matching file on this shelf already has these tags.' : 'None of these files are on this shelf yet.') : null,
     looks.length ? h('p', { class: 'small' }, `${plural(looks.length, 'tag')} would get back ${looks.length === 1 ? 'its' : 'their'} color, star or heart. Settings you have already made here are kept.`) : null,
+    parsed.folders.length ? h('p', { class: 'small' }, fp.plan.length
+      ? [newF.length ? `${plural(newF.length, 'folder')} would be added with ${newF.length === 1 ? 'its' : 'their'} files in the saved order.` : '', oldF.length ? ` ${plural(oldF.length, 'folder')} here would get missing tags or files.` : ''].join('').trim()
+      : 'Every folder in the backup is already here.') : null,
+    fp.missing ? h('p', { class: 'small' }, `${plural(fp.missing, 'file')} in the backup's folders ${fp.missing === 1 ? "isn't" : "aren't"} on this shelf, so ${fp.missing === 1 ? 'it is' : 'they are'} left out of those folders. Add them, then restore again to fill the folders in.`) : null,
     plan.missing ? h('p', { class: 'small' }, `${plural(plan.missing, 'file')} in the backup ${plan.missing === 1 ? "isn't" : "aren't"} here. Add them with the same file names, then restore again.`) : null,
     h('div', { class: 'row' },
       work ? [h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Cancel'), go] : h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Close')),
@@ -996,6 +1387,7 @@ function syncHeader() {
     onChange: tags => { setTags(id, tags).then(foldCount).catch(() => { const cur = S.byId.get(id); if (cur && viewerEd && S.viewing === id) viewerEd.setTags(cur.tags); }); },
   });
   $('vTags').replaceChildren(viewerEd.el);
+  renderViewerFolders(id);
   foldCount();
 }
 /* The Tags panel under the photo can be folded away to leave just a slim bar (and the choice is remembered). */
@@ -1135,7 +1527,7 @@ track.addEventListener('click', e => {
 $('vFold').addEventListener('click', () => setFold(!$('vPanel').classList.contains('folded')));
 if (pref.get('fold', '0') === '1') { $('vPanel').classList.add('folded'); $('vFold').setAttribute('aria-expanded', 'false'); }
 function openViewer(id) {
-  S.viewList = visible().map(i => i.id);
+  S.viewList = visible().filter(e => e.kind !== 'folder').map(i => i.id); // in a folder: that folder's order
   S.viewing = id;
   viewerLast = document.activeElement;
   $('viewer').hidden = false;
@@ -1174,14 +1566,15 @@ function navigate(dir) {
 
 /* ---------- rendering ---------- */
 function render() {
-  const vis = S.mode === 'ready' ? visible() : [];
-  renderStatus(vis); renderChips(); renderSummary(); renderGrid(vis); renderSelbar(); renderStore(); renderSuggest();
+  const ready = S.mode === 'ready', P = ready ? pool() : [], vis = ready ? visible(P) : [];
+  S.rail = railCounts(P);
+  renderStatus(vis, P); renderFolderBar(); renderChips(P); renderSummary(); renderGrid(vis); renderSelbar(); renderStore(); renderSuggest();
 }
-function renderStatus(vis) {
-  const ready = S.mode === 'ready';
-  $('count').textContent = ready ? plural(S.items.length, 'item') : '';
-  const filtered = S.q.trim() || S.type !== 'all' || S.tags.size || S.anyTags.size || S.notTags.size || S.untagged;
-  $('hits').textContent = ready && filtered ? vis.length + '/' + S.items.length : '';
+function renderStatus(vis, P) {
+  const ready = S.mode === 'ready', f = S.folder && S.fById.get(S.folder);
+  $('count').textContent = !ready ? '' : f ? plural(f.items.length, 'file') : S.adding ? plural(P.length, 'file') : plural(S.items.length, 'item') + (S.folders.length ? ' · ' + plural(S.folders.length, 'folder') : '');
+  const filtered = hasFilters() || (!S.folder && !S.adding && S.scope.size);
+  $('hits').textContent = ready && filtered ? vis.length + '/' + P.length : '';
   $('clearQ').hidden = !S.q;
   $('infoBtn').hidden = !ready;
 }
@@ -1216,20 +1609,28 @@ function tagChip(t, n) {
     h('span', { class: 'nm' }, t), heart(t), h('b', null, n));
   return b;
 }
-function renderChips() {
+const SCOPES = [['loose', 'Loose files', 'Files that are in no folder'], ['in', 'In folders', 'Files that are in at least one folder'], ['folder', 'Folders', 'The folders themselves']];
+function renderChips(P = []) {
   const frag = document.createDocumentFragment();
   const pill = $('tagMode');
   pill.hidden = true;
   for (const [k, label] of [['all', 'All'], ['image', 'Photos'], ['gif', 'GIFs'], ['video', 'Videos']]) {
     frag.append(h('button', { class: 'chip', type: 'button', 'aria-pressed': String(S.type === k), onclick: () => { S.type = k; refilter(); } }, label));
   }
-  if (S.mode === 'ready' && S.items.length) {
+  const kinds = $('kinds');
+  if (S.mode === 'ready' && !S.folder && !S.adding) { // what to look at: loose files, files that are in folders, the folders (none picked = every file)
+    kinds.replaceChildren(h('span', { class: 'lab' }, 'Show'), ...SCOPES.map(([k, label, hint]) => h('button', { class: 'chip', type: 'button', title: hint, 'data-scope': k, 'aria-pressed': String(S.scope.has(k)), onclick: () => { if (!S.scope.delete(k)) S.scope.add(k); refilter(); } }, label)));
+    kinds.hidden = false;
+  } else { kinds.hidden = true; kinds.replaceChildren(); }
+  if (S.mode === 'ready' && (S.items.length || S.folders.length)) {
     frag.append(h('span', { class: 'sep', 'aria-hidden': 'true' }));
     let untagged = 0;
-    for (const it of S.items) if (!it.tags.length) untagged++;
+    for (const it of P) if (!it.tags.length) untagged++;
     if (untagged) frag.append(h('button', { class: 'tag', type: 'button', 'aria-pressed': String(S.untagged), onclick: () => { S.untagged = !S.untagged; refilter(); $('chips').scrollLeft = 0; } }, 'untagged', h('b', null, untagged)));
     const rank = t => ({ all: 0, any: 1, not: 2 })[tagState(t)] ?? 3; // chips that are on come first: required, any of, left out
-    const ranked = [...tagCounts()].sort((a, b) => rank(a[0]) - rank(b[0]) || byRank(a, b)); // then favorites, then the busiest
+    const counts = new Map(S.rail);
+    for (const set of [S.tags, S.anyTags, S.notTags]) for (const t of set) if (!counts.has(t)) counts.set(t, 0); // a tag that is on stays in the row (so it can be turned off) even if nothing shown has it
+    const ranked = [...counts].sort((a, b) => rank(a[0]) - rank(b[0]) || byRank(a, b)); // then favorites, then the busiest
     for (const [t, n] of ranked) frag.append(tagChip(t, n));
     if (ranked.length >= 2) { // the mode button only makes sense once there is more than one tag to combine
       pill.hidden = false;
@@ -1258,6 +1659,7 @@ const io = new IntersectionObserver(entries => {
   for (const e of entries) { if (e.isIntersecting) thumbIn(e.target); else thumbOut(e.target); }
 }, { rootMargin: '900px 0px' });
 async function thumbIn(tile) {
+  if (tile._cells) { folderThumbIn(tile); return; }
   tile._on = true;
   if (tile._url) return;
   const it = S.byId.get(tile.dataset.id);
@@ -1271,6 +1673,7 @@ async function thumbIn(tile) {
   tile._img.src = tile._url;
 }
 function thumbOut(tile) {
+  if (tile._cells) { folderThumbOut(tile); return; }
   tile._on = false;
   if (!tile._url) return;
   tile._img.removeAttribute('src');
@@ -1285,12 +1688,58 @@ function makeTile(it) {
     it.kind === 'gif' ? h('span', { class: 'badge' }, 'GIF') : null,
     it.kind === 'video' ? h('span', { class: 'badge' }, icon('play', 10), it.dur ? fmtDur(it.dur) : 'VIDEO') : null,
     h('span', { class: 'flag', 'aria-hidden': 'true', hidden: true }, h('i')),
+    h('span', { class: 'pos', 'aria-hidden': 'true' }),
     h('span', { class: 'tick' }, icon('check', 14)));
-  tile._img = img; tile._url = null; tile._on = false; tile._flag = tile.querySelector('.flag'); tile._fk = '';
+  tile._img = img; tile._url = null; tile._on = false; tile._flag = tile.querySelector('.flag'); tile._fk = ''; tile._pos = tile.querySelector('.pos');
   tile.setAttribute('aria-label', KIND[it.kind] + ': ' + it.name);
   img.addEventListener('error', () => tile.classList.add('broken'));
   io.observe(tile);
   return tile;
+}
+/* A folder tile: up to four of its first files as a cover, its name and how many files it holds. */
+function makeFolderTile(f) {
+  const cells = [0, 1, 2, 3].map(() => h('img', { alt: '', decoding: 'async', draggable: 'false', hidden: true }));
+  const cover = h('span', { class: 'fcover' }, cells), empty = h('span', { class: 'fempty' }, icon('folder', 34)), nm = h('b'), ct = h('i');
+  const tile = h('button', { class: 'tile folder', type: 'button', 'data-id': f.id },
+    cover, empty, h('span', { class: 'flabel' }, icon('folder', 14, true), nm, ct),
+    h('span', { class: 'flag', 'aria-hidden': 'true', hidden: true }, h('i')));
+  Object.assign(tile, { _cells: cells, _cover: cover, _empty: empty, _name: nm, _count: ct, _urls: [], _on: false, _gen: 0, _busy: -1, _nk: '', _ck: '', _flag: tile.querySelector('.flag'), _fk: '' });
+  io.observe(tile);
+  return tile;
+}
+function paintFolder(t, f) {
+  const n = f.items.length, key = f.name + '|' + n;
+  if (t._nk !== key) {
+    t._nk = key; t._name.textContent = f.name; t._count.textContent = String(n);
+    t.setAttribute('aria-label', 'Folder: ' + f.name + ', ' + plural(n, 'file'));
+    t._empty.hidden = n > 0; t._cover.dataset.n = String(Math.min(n, 4));
+    t._cells.forEach((c, i) => { c.hidden = i >= n; });
+  }
+  const ck = f.items.slice(0, 4).join(',');
+  if (t._ck !== ck) { t._ck = ck; const was = t._on; folderThumbOut(t); if (was) folderThumbIn(t); } // the first files changed: load the new cover
+}
+function folderThumbIn(t) {
+  t._on = true;
+  if (t._urls.length || t._busy === t._gen) return;
+  const f = S.fById.get(t.dataset.id);
+  if (!f) return;
+  const gen = t._gen;
+  t._busy = gen;
+  f.items.slice(0, 4).forEach(async (id, i) => {
+    const it = S.byId.get(id), store = it && (it.thumb ? 'thumbs' : it.kind === 'video' ? null : 'blobs');
+    if (!store) return;
+    let blob = null;
+    try { blob = await dbGet(store, id); } catch (e) { return; }
+    if (!blob || !t._on || t._gen !== gen) return; // scrolled away or the cover changed while this was loading
+    const u = URL.createObjectURL(blob);
+    t._urls.push(u); t._cells[i].src = u;
+  });
+}
+function folderThumbOut(t) {
+  t._on = false; t._gen++; t._busy = -1;
+  for (const u of t._urls) URL.revokeObjectURL(u);
+  t._urls = [];
+  for (const c of t._cells) c.removeAttribute('src');
 }
 /* The corner flag: the colors of this file's starred tags, up to three, favorites first. */
 function flagColors(it) {
@@ -1333,13 +1782,21 @@ function layoutGrid() {
   const rows = Math.ceil(vis.length / cols), [first, last] = viewRows(row);
   const r0 = Math.max(0, Math.min(rows, first - AHEAD)), r1 = Math.min(rows, Math.max(r0, last + AHEAD));
   const frag = document.createDocumentFragment(), keep = new Set();
+  let pos = r0 * cols;
   for (const it of vis.slice(r0 * cols, r1 * cols)) {
+    const isF = it.kind === 'folder';
     let t = tiles.get(it.id);
-    if (!t) { t = makeTile(it); tiles.set(it.id, t); }
+    if (!t) { t = isF ? makeFolderTile(it) : makeTile(it); tiles.set(it.id, t); }
     paintFlag(t, it);
-    const on = S.picked.has(it.id);
-    t.classList.toggle('sel', on);
-    if (S.select) t.setAttribute('aria-pressed', String(on)); else t.removeAttribute('aria-pressed');
+    if (isF) paintFolder(t, it);
+    else {
+      const on = S.picked.has(it.id);
+      t.classList.toggle('sel', on);
+      t.classList.toggle('lift', S.lift === it.id);
+      if (S.select) t.setAttribute('aria-pressed', String(on)); else t.removeAttribute('aria-pressed');
+      t._pos.textContent = S.reorder ? String(pos + 1) : '';
+    }
+    pos++;
     keep.add(it.id);
     frag.append(t);
   }
@@ -1347,13 +1804,19 @@ function layoutGrid() {
   g.style.paddingTop = (GRID_PAD + r0 * row) + 'px';
   g.style.paddingBottom = ((rows - r1) * row) + 'px';
   g.classList.toggle('selecting', S.select);
+  g.classList.toggle('reordering', S.reorder);
   g.replaceChildren(frag);
   drawn = { r0, r1, cols, rows };
 }
 function renderGrid(vis) {
   gridVis = vis;
   layoutGrid();
-  emptyState(S.mode === 'connecting' ? 'connecting' : S.mode === 'unavailable' ? 'unavailable' : !S.items.length ? 'blank' : !vis.length ? 'nomatch' : null);
+  emptyState(S.mode === 'connecting' ? 'connecting' : S.mode === 'unavailable' ? 'unavailable'
+    : vis.length ? null
+    : S.folder ? (hasFilters() ? 'nomatch' : 'emptyfolder')
+    : S.adding ? (hasFilters() ? 'nomatch' : 'noadd')
+    : !S.items.length && !S.scope.size ? 'blank'
+    : S.scope.size === 1 && S.scope.has('folder') && !S.folders.length && !hasFilters() ? 'nofolders' : 'nomatch');
 }
 let gridFrame = 0;
 function gridMoved() { // scrolling or turning the phone: draw more rows once the screen gets near the edge of what is drawn
@@ -1382,20 +1845,41 @@ function emptyState(kind) {
       h('p', null, 'Add photos, GIFs and videos from your phone. Give them tags as you add them, then find them by tag whenever you like. Everything stays on this phone.'),
       h('button', { class: 'btn primary', type: 'button', onclick: pickFiles }, 'Add files'),
     ],
+    emptyfolder: () => [
+      h('h2', null, 'This folder is empty'),
+      h('p', null, 'Add files you already have on the shelf, or add new ones straight into it.'),
+      h('div', { class: 'opts' }, h('button', { class: 'btn primary', type: 'button', onclick: () => beginAdding(S.folder) }, 'Add from shelf'), h('button', { class: 'btn', type: 'button', onclick: pickFiles }, 'Add new files')),
+    ],
+    noadd: () => [h('h2', null, 'Nothing to add'), h('p', null, 'Every file on the shelf is already in this folder.'), h('button', { class: 'btn', type: 'button', onclick: popView }, 'Back')],
+    nofolders: () => [
+      h('h2', null, 'No folders yet'),
+      h('p', null, 'A folder holds files in an order you choose and has tags of its own. Make one here, or select files and tap Folder.'),
+      h('button', { class: 'btn primary', type: 'button', onclick: () => openNewFolder(true) }, 'New folder'),
+    ],
     nomatch: () => [h('h2', null, 'No matches'), h('p', null, 'Nothing on the shelf fits these filters.'), h('button', { class: 'btn', type: 'button', onclick: clearFilters }, 'Clear filters')],
   };
   e.replaceChildren(...views[kind]());
   e.hidden = false;
 }
 function renderSelbar() {
-  const ready = S.mode === 'ready';
+  const ready = S.mode === 'ready', adding = !!S.adding, f = S.folder && S.fById.get(S.folder);
   $('selbar').hidden = !S.select;
-  $('fab').hidden = S.select || !ready;
-  $('selectBtn').hidden = !ready || !S.items.length;
+  $('rbar').hidden = !S.reorder;
+  $('fab').hidden = S.select || S.reorder || !ready || adding;
+  $('selectBtn').hidden = !ready || adding || S.reorder || !(f ? f.items.length : S.items.length);
   $('selectBtn').textContent = S.select ? 'Done' : 'Select';
   const n = S.picked.size;
-  $('selCount').textContent = n ? n + ' selected' : 'Tap to select';
-  for (const id of ['selShare', 'selTag', 'selDel']) $(id).disabled = !n;
+  $('selCount').textContent = adding ? (n ? n + ' to add' : 'Tap files to add') : n ? n + ' selected' : 'Tap to select';
+  for (const id of ['selShare', 'selTag', 'selFolder', 'selRemove', 'selDel', 'selAdd']) $(id).disabled = !n;
+  for (const id of ['selShare', 'selTag', 'selFolder', 'selDel']) $(id).hidden = adding;
+  $('selRemove').hidden = !f || adding;
+  $('selAdd').hidden = !adding;
+  $('selAdd').textContent = n ? 'Add ' + n : 'Add';
+  $('selAll').hidden = false;
+  if (S.reorder) {
+    $('rCount').textContent = S.lift ? 'Tap where it should go' : 'Tap a file to pick it up';
+    $('rStart').disabled = $('rEnd').disabled = !S.lift;
+  }
 }
 function renderStore() {
   const f = $('store');
@@ -1407,7 +1891,7 @@ function renderStore() {
   f.hidden = false;
 }
 function renderSelection() {
-  for (const [id, t] of tiles) { const on = S.picked.has(id); t.classList.toggle('sel', on); t.setAttribute('aria-pressed', String(on)); }
+  for (const [id, t] of tiles) { if (t._cells) continue; const on = S.picked.has(id); t.classList.toggle('sel', on); t.setAttribute('aria-pressed', String(on)); }
   renderSelbar();
 }
 function installNote() {
@@ -1422,9 +1906,9 @@ function installNote() {
 }
 
 /* ---------- actions ---------- */
-function setSelect(on) { S.select = on; if (!on) S.picked.clear(); render(); }
+function setSelect(on) { S.select = on; if (on) { S.reorder = false; S.lift = null; } if (!on) S.picked.clear(); render(); }
 function togglePick(id) { if (S.picked.has(id)) S.picked.delete(id); else S.picked.add(id); renderSelection(); }
-function clearFilters() { S.q = ''; $('q').value = ''; S.type = 'all'; S.tags.clear(); S.anyTags.clear(); S.notTags.clear(); S.untagged = false; refilter(); }
+function clearFilters() { S.q = ''; $('q').value = ''; S.type = 'all'; S.tags.clear(); S.anyTags.clear(); S.notTags.clear(); S.untagged = false; S.scope.clear(); refilter(); }
 function pickFiles() { $('file').click(); }
 
 /* ---------- search: tag suggestions ---------- */
@@ -1448,7 +1932,7 @@ const pickHow = ty => ty.afterOr ? 'text' : ty.neg ? 'not' : S.tagMode;
 const PICK_HINT = { all: 'tap to require', any: 'tap for any of', not: 'tap to leave out', text: 'tap to add' };
 function suggestTags() {
   const ty = typing(), { token, whole } = ty;
-  let list = [...tagCounts()].filter(([t]) => !tagState(t));
+  let list = [...S.rail].filter(([t]) => !tagState(t)); // tags on what is being looked at (files, or folders, or both)
   if (token) list = list.filter(([t]) => t.includes(token) || (whole && t.includes(whole)));
   list.sort((a, b) => (isFav(b[0]) - isFav(a[0])) || (Number(b[0].startsWith(token)) - Number(a[0].startsWith(token))) || byCount(a, b)); // favorites first
   return { list: list.slice(0, 8), token, ty };
@@ -1494,13 +1978,25 @@ $('clearQ').addEventListener('click', () => { S.q = ''; $('q').value = ''; refil
 $('selectBtn').addEventListener('click', () => setSelect(!S.select));
 $('infoBtn').addEventListener('click', openInfo);
 $('selAll').addEventListener('click', () => {
-  const ids = visible().map(i => i.id);
+  const ids = visible().filter(e => e.kind !== 'folder').map(i => i.id);
   if (ids.length && ids.every(id => S.picked.has(id))) S.picked.clear(); else ids.forEach(id => S.picked.add(id));
   renderSelection();
 });
 $('selShare').addEventListener('click', () => shareItems([...S.picked]));
 $('selTag').addEventListener('click', openBulkTag);
 $('selDel').addEventListener('click', () => confirmDelete([...S.picked]));
+$('selFolder').addEventListener('click', () => openFolderPicker([...S.picked]));
+$('selAdd').addEventListener('click', finishAdding);
+$('selRemove').addEventListener('click', async () => {
+  const f = S.fById.get(S.folder);
+  if (!f || !S.picked.size) return;
+  try { const n = await removeFromFolder(f, [...S.picked]); setSelect(false); toast(`Took ${plural(n, 'file')} out of “${f.name}”. They are still on the shelf.`); }
+  catch (e) { toast("Couldn't save that on this phone."); }
+});
+$('backBtn').addEventListener('click', popView);
+$('rStart').addEventListener('click', () => liftTo('start'));
+$('rEnd').addEventListener('click', () => liftTo('end'));
+$('rDone').addEventListener('click', () => setReorder(false));
 $('fab').addEventListener('click', pickFiles);
 $('tagfile').addEventListener('change', e => {
   const f = e.target.files[0];
@@ -1518,7 +2014,7 @@ let lpTimer = 0, lpX = 0, lpY = 0, eatClick = false;
 const grid = $('grid');
 grid.addEventListener('pointerdown', e => {
   const t = e.target.closest('.tile');
-  if (!t || S.select) return;
+  if (!t || S.select || S.reorder || t.classList.contains('folder')) return;
   lpX = e.clientX; lpY = e.clientY;
   lpTimer = setTimeout(() => { eatClick = true; setSelect(true); togglePick(t.dataset.id); }, 480);
 });
@@ -1529,7 +2025,11 @@ grid.addEventListener('click', e => {
   const t = e.target.closest('.tile');
   if (!t) return;
   if (eatClick) { eatClick = false; return; }
-  if (S.select) togglePick(t.dataset.id); else openViewer(t.dataset.id);
+  const id = t.dataset.id;
+  if (t.classList.contains('folder')) openFolder(id);
+  else if (S.reorder) reorderTap(id);
+  else if (S.select) togglePick(id);
+  else openViewer(id);
 });
 
 /* viewer controls */
@@ -1548,7 +2048,9 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     if (!$('scrim').hidden) closeSheet();
     else if (!$('viewer').hidden) { if (isFull()) setFull(false); else closeViewer(); }
-    else if (S.select) setSelect(false);
+    else if (S.reorder) setReorder(false);
+    else if (S.select && !S.adding) setSelect(false);
+    else if (S.folder || S.adding) popView();
   } else if (!typing && !$('viewer').hidden && $('scrim').hidden) {
     if (e.key === 'ArrowLeft') navigate(-1);
     if (e.key === 'ArrowRight') navigate(1);

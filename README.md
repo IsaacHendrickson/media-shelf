@@ -49,6 +49,26 @@ Tag colors, stars and hearts are stored in a `tags` table in the phone's databas
 version 2; an older library upgrades in place without touching any files) and are included in
 the tag backup.
 
+## Folders
+A folder has a name, tags of its own, and holds files in an order you choose. A file can be in any
+number of folders, and files in folders still show in the main grid.
+
+- **Make one:** select files, tap **Folder**, and pick a folder or name a new one. Or turn on **Folders**
+  in the *Show* row and tap **New folder**. Files go in at the end, in the order you tapped them.
+- **Look at them:** the *Show* row picks what you see. **Loose files** = files in no folder, **In folders** =
+  files in at least one folder, **Folders** = the folders themselves. Turn on any mix (none on = every
+  file). Folder tags and names are searched like file tags and names; a folder's tags never count as
+  tags on the files inside it, and the tag row shows the tags of whatever is being shown.
+- **Inside a folder:** the files are in the folder's order and the viewer swipes through them in that
+  order. **Add from shelf** picks existing files, **ADD** imports new ones straight into it, **Edit
+  folder** renames it, edits its tags, sorts it (A to Z, by date, reverse) or deletes it (the files stay
+  on the shelf). Select files and tap **Remove** to take them out of the folder only.
+- **Reorder:** tap a file to pick it up, then tap the file whose place it should take, or use
+  **To start** / **To end**.
+- Deleting a file takes it out of every folder. The tag backup includes folders (name, tags, files in
+  order); restoring adds back folders that are missing and fills in missing files and tags in ones that
+  exist.
+
 ## Viewing and zooming
 Tap a photo to hide or show the bars (full screen); the Tags panel at the bottom folds away too.
 To zoom, pinch with two fingers or double-tap a photo (double-tap again to zoom back out). While
