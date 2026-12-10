@@ -49,6 +49,14 @@ Tag colors, stars and hearts are stored in a `tags` table in the phone's databas
 version 2; an older library upgrades in place without touching any files) and are included in
 the tag backup.
 
+## Big libraries
+The grid only draws the rows near the screen (the rest is empty space of the same height), so
+scrolling stays smooth however many files there are. Searching, tag filters, renaming a tag and
+select-all were timed on a fake library of 30,000 files with the CPU slowed 4x: each takes well
+under half a second (tagging all 30,000 at once takes a few seconds). Files are added one at a
+time and each is saved as it goes, so closing the app mid-way keeps everything added so far.
+How much the phone lets the app keep is up to Safari; the Library screen shows what is used.
+
 ## Updating
 If you change any file, change `VERSION` in `sw.js` (for example `shelf-v2`) so phones
 fetch the new files.

@@ -3,7 +3,6 @@
 (() => {
 'use strict';
 
-const PAGE = 300; // tiles drawn per step; more are drawn as you scroll
 const KIND = { image: 'Photo', gif: 'GIF', video: 'Video' };
 const EXT_MIME = {
   jpg: 'image/jpeg', jpeg: 'image/jpeg', jpe: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp',
@@ -64,7 +63,7 @@ function toast(msg) {
 }
 
 /* ---------- state ---------- */
-const S = { mode: 'connecting', items: [], byId: new Map(), meta: new Map(), q: '', type: 'all', tags: new Set(), anyTags: new Set(), notTags: new Set(), tagMode: 'all', untagged: false, select: false, picked: new Set(), viewing: null, viewList: [], usage: null, sort: 'added', limit: PAGE };
+const S = { mode: 'connecting', items: [], byId: new Map(), meta: new Map(), q: '', type: 'all', tags: new Set(), anyTags: new Set(), notTags: new Set(), tagMode: 'all', untagged: false, select: false, picked: new Set(), viewing: null, viewList: [], usage: null, sort: 'added' };
 let DB = null, viewerEd = null, viewerLast = null, sheetLast = null, sheetLocked = false, sheetAt = 0;
 const tiles = new Map();
 
@@ -1044,7 +1043,7 @@ function renderStatus(vis) {
   $('clearQ').hidden = !S.q;
   $('infoBtn').hidden = !ready;
 }
-function refilter() { S.limit = PAGE; render(); }
+function refilter() { render(); }
 /* A tag filter is one of: required (all), one of a group where any will do (any), or left out (not). */
 const TAP_MODES = ['all', 'any', 'not'];
 const TAP_HINT = { all: 'Tapping a tag now requires it.', any: 'Tapping tags now allows files that have any one of them.', not: 'Tapping a tag now leaves out files that have it.' };
@@ -1171,26 +1170,62 @@ function paintFlag(tile, it) {
     : 'linear-gradient(135deg,' + cols.map((c, i) => `${c} ${cut[i]}% ${cut[i + 1]}%`).join(',') + ')';
   fl.dataset.n = cols.length;
 }
-function renderGrid(vis) {
-  const shown = vis.slice(0, S.limit);
-  const frag = document.createDocumentFragment();
-  for (const it of shown) {
+/* The grid draws only the rows near the screen; the rows above and below are empty space of the same height (padding).
+   So a library of 30,000 files costs the same to scroll through as one of 300. */
+const GRID_PAD = 2;   // the grid's own top padding in style.css
+const AHEAD = 10;     // rows kept drawn above and below what is on screen
+let gridVis = [], drawn = { r0: 0, r1: 0, cols: 0, rows: 0 };
+function gridGeometry() {
+  const g = $('grid'), cs = getComputedStyle(g);
+  const cols = Math.max(1, cs.gridTemplateColumns.split(' ').length);
+  const gap = parseFloat(cs.rowGap) || 0;
+  const inner = g.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
+  return { cols, row: (inner - gap * (cols - 1)) / cols + gap }; // tiles are square, so a row is a tile plus one gap
+}
+function viewRows(row) { // first and last grid row that are on screen
+  const top = $('grid').getBoundingClientRect().top + window.scrollY + GRID_PAD;
+  return [Math.floor((window.scrollY - top) / row), Math.ceil((window.scrollY + window.innerHeight - top) / row)];
+}
+function layoutGrid() {
+  const g = $('grid'), vis = gridVis, { cols, row } = gridGeometry();
+  const rows = Math.ceil(vis.length / cols), [first, last] = viewRows(row);
+  const r0 = Math.max(0, Math.min(rows, first - AHEAD)), r1 = Math.min(rows, Math.max(r0, last + AHEAD));
+  const frag = document.createDocumentFragment(), keep = new Set();
+  for (const it of vis.slice(r0 * cols, r1 * cols)) {
     let t = tiles.get(it.id);
     if (!t) { t = makeTile(it); tiles.set(it.id, t); }
     paintFlag(t, it);
     const on = S.picked.has(it.id);
     t.classList.toggle('sel', on);
     if (S.select) t.setAttribute('aria-pressed', String(on)); else t.removeAttribute('aria-pressed');
+    keep.add(it.id);
     frag.append(t);
   }
-  $('grid').classList.toggle('selecting', S.select);
-  $('grid').replaceChildren(frag);
-  $('more').hidden = shown.length >= vis.length;
+  for (const [id, t] of tiles) if (!keep.has(id)) { io.unobserve(t); thumbOut(t); tiles.delete(id); } // tiles that left the window are let go
+  g.style.paddingTop = (GRID_PAD + r0 * row) + 'px';
+  g.style.paddingBottom = ((rows - r1) * row) + 'px';
+  g.classList.toggle('selecting', S.select);
+  g.replaceChildren(frag);
+  drawn = { r0, r1, cols, rows };
+}
+function renderGrid(vis) {
+  gridVis = vis;
+  layoutGrid();
   emptyState(S.mode === 'connecting' ? 'connecting' : S.mode === 'unavailable' ? 'unavailable' : !S.items.length ? 'blank' : !vis.length ? 'nomatch' : null);
 }
-new IntersectionObserver(es => {
-  if (es.some(e => e.isIntersecting)) { S.limit += PAGE; render(); }
-}, { rootMargin: '1400px 0px' }).observe($('more'));
+let gridFrame = 0;
+function gridMoved() { // scrolling or turning the phone: draw more rows once the screen gets near the edge of what is drawn
+  if (gridFrame) return;
+  gridFrame = requestAnimationFrame(() => {
+    gridFrame = 0;
+    if (!gridVis.length) return;
+    const { cols, row } = gridGeometry(), [first, last] = viewRows(row);
+    const edge = (first < drawn.r0 + 3 && drawn.r0 > 0) || (last > drawn.r1 - 3 && drawn.r1 < drawn.rows);
+    if (edge || cols !== drawn.cols) layoutGrid();
+  });
+}
+window.addEventListener('scroll', gridMoved, { passive: true });
+window.addEventListener('resize', gridMoved);
 
 function emptyState(kind) {
   const e = $('empty');
