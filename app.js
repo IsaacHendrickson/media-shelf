@@ -1008,6 +1008,18 @@ function setFold(on) {
   pref.set('fold', on ? '1' : '0');
   foldCount();
 }
+/* Full screen: hide the bars and the tags so the photo fills the screen. Tap a photo (or the buttons) to toggle; it stays on while swiping between files. */
+function setFull(on) {
+  const v = $('viewer');
+  if (on && viewerEd) { viewerEd.commit(); if ($('vPanel').contains(document.activeElement)) document.activeElement.blur(); }
+  v.classList.toggle('full', on);
+  $('vFull').setAttribute('aria-pressed', String(on));
+  (on ? $('vExit') : $('vFull')).focus({ preventScroll: true });
+}
+const isFull = () => $('viewer').classList.contains('full');
+$('vFull').addEventListener('click', () => setFull(true));
+$('vExit').addEventListener('click', () => setFull(false));
+track.addEventListener('click', e => { if (e.target.matches('.v-slide > img')) setFull(!isFull()); }); // photos and GIFs; videos keep their own tap controls
 $('vFold').addEventListener('click', () => setFold(!$('vPanel').classList.contains('folded')));
 if (pref.get('fold', '0') === '1') { $('vPanel').classList.add('folded'); $('vFold').setAttribute('aria-expanded', 'false'); }
 function openViewer(id) {
@@ -1034,6 +1046,7 @@ function closeViewer() {
   vs.order = []; vs.index = new Map(); vs.loaded.clear(); vs.goal = null; vs.touching = false;
   track.replaceChildren();
   $('viewer').hidden = true;
+  $('viewer').classList.remove('full');
   document.body.classList.remove('noscroll');
   if (viewerLast && viewerLast.focus && document.contains(viewerLast)) viewerLast.focus();
 }
@@ -1421,11 +1434,12 @@ document.addEventListener('keydown', e => {
   const typing = /^(INPUT|TEXTAREA)$/.test((e.target || {}).tagName || '');
   if (e.key === 'Escape') {
     if (!$('scrim').hidden) closeSheet();
-    else if (!$('viewer').hidden) closeViewer();
+    else if (!$('viewer').hidden) { if (isFull()) setFull(false); else closeViewer(); }
     else if (S.select) setSelect(false);
   } else if (!typing && !$('viewer').hidden && $('scrim').hidden) {
     if (e.key === 'ArrowLeft') navigate(-1);
     if (e.key === 'ArrowRight') navigate(1);
+    if (e.key === 'f') setFull(!isFull());
   }
 });
 

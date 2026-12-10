@@ -114,6 +114,9 @@ button,input{font:inherit;color:inherit}
 .v-pos{font:400 12px var(--mono);color:#a9afba;padding:0 4px}
 .v-stage{position:relative;flex:1;min-height:0}
 .v-nav{position:absolute;top:50%;z-index:2;width:44px;height:44px;margin-top:-22px;display:grid;place-items:center;border:0;border-radius:50%;background:rgba(0,0,0,.5);color:#fff;cursor:pointer}
+.v-exit{display:none;position:absolute;z-index:3;top:calc(10px + env(safe-area-inset-top));right:10px;width:40px;height:40px;place-items:center;border:0;border-radius:50%;background:rgba(0,0,0,.45);color:#fff;opacity:.75;cursor:pointer}
+.viewer.full .v-exit{display:grid}
+.viewer.full .v-top,.viewer.full .v-panel,.viewer.full .v-nav{display:none}
 .v-nav:disabled{opacity:.25;cursor:default}
 .v-nav.prev{left:8px}
 .v-nav.next{right:8px}
