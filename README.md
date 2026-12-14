@@ -34,6 +34,20 @@ The ALL / ANY / NOT button in the search box decides what tapping a tag does: re
 allow any one of the tapped tags, or leave out files that have it. A line under the tags
 spells out how the search was read.
 
+## Sorting, and finding files that were never tagged
+Library (the i button) → **Sort**: *Newest added*, *Date taken*, *Name*, or **Last tagged**.
+
+**Last tagged** puts the files you tagged most recently first. The longer since a file was tagged, the
+farther down it goes, so files that were never tagged sit at the very end (the *untagged* chip in the tag
+row shows only those). Tag a file and it jumps to the top. Folders sort the same way.
+
+- What counts as tagging a file: changing its own tags (in the viewer or with *Select → Tag*), changing
+  its folder's tags, or putting it in a folder that gives it a tag it did not have. Renaming a tag does
+  not count. Putting back a tag it already had does not either.
+- The time is saved with the file (`tg`) and with each folder, and goes into the tag backup, so a
+  restore keeps the order. Files tagged before this existed have no time: they come after everything
+  tagged since, newest added first, and before the files with no tags at all.
+
 ## Managing tags
 Library (the i button) → **Manage tags**, or press and hold a tag in the row under the search box.
 

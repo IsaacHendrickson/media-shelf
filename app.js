@@ -71,12 +71,30 @@ let DB = null, viewerEd = null, viewerLast = null, sheetLast = null, sheetLocked
 const tiles = new Map();
 
 const COLL = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }); // one shared collator is far faster than localeCompare(…, options) on every comparison
+const TK = new Map(); // entry id -> how long ago it was tagged, for the "Last tagged" sort (bigger = more recent)
 const CMP = {
   added: (a, b) => b.added - a.added,
   taken: (a, b) => (b.taken || b.added) - (a.taken || a.added),
   name: (a, b) => COLL.compare(a.name, b.name),
+  tagged: (a, b) => (TK.get(b.id) - TK.get(a.id)) || (b.added - a.added), // most recently tagged first; the longer since, the farther down
 };
-function resortFolders() { S.folders.sort(CMP[S.sort]); S.fById = new Map(S.folders.map(f => [f.id, f])); }
+/* When an entry was last tagged: the later of its own tag change and its folders' tag changes (a folder's tags are the file's tags too).
+   0 = it has tags from before Shelf kept track of this; -1 = it has no tags at all, so it is the longest ago there is. */
+function tagKey(e) {
+  if (!tagsOf(e).length) return -1;
+  let t = e.tg || 0;
+  for (const f of S.inF.get(e.id) || []) if (f.tags.length && (f.tg || 0) > t) t = f.tg;
+  return t;
+}
+function resortFolders() {
+  if (S.sort === 'tagged') for (const f of S.folders) TK.set(f.id, tagKey(f));
+  S.folders.sort(CMP[S.sort]); S.fById = new Map(S.folders.map(f => [f.id, f]));
+}
+function resortItems() { // needs reindex() to have run: a file's folders count towards when it was tagged
+  if (S.sort === 'tagged') for (const it of S.items) TK.set(it.id, tagKey(it));
+  S.items.sort(CMP[S.sort]);
+}
+const retagItems = () => { if (S.sort === 'tagged') resortItems(); }; // call after tags (or folder tags) changed
 function reindex() { // S.inF: file id -> the folders it is in, in the folder list's order (a file in no folder is not in the map). S.ft: file id -> the tags its folders give it.
   const m = new Map(), ft = new Map();
   for (const f of S.folders) {
@@ -103,7 +121,7 @@ function inheritedOf(it) {
   for (const f of S.inF.get(it.id) || []) for (const t of f.tags) if (!it.tags.includes(t)) { const a = m.get(t); if (a) a.push(f.name); else m.set(t, [f.name]); }
   return [...m].map(([t, from]) => [t, from.join(', ')]).sort((a, b) => byRank([a[0], 1], [b[0], 1]));
 }
-function resort() { S.items.sort(CMP[S.sort]); S.byId = new Map(S.items.map(i => [i.id, i])); resortFolders(); reindex(); }
+function resort() { TK.clear(); resortFolders(); reindex(); resortItems(); S.byId = new Map(S.items.map(i => [i.id, i])); }
 
 /* kind = 'file' counts the tags files have (their own and their folders'), 'folder' the tags on folders; no kind counts both. */
 function tagCounts(kind) {
@@ -252,7 +270,7 @@ function txDone(t, fn) {
 const plain = it => ({ ...it, tags: it.tags.slice() });
 const putItems = items => txDone(DB.transaction('items', 'readwrite'), t => { const s = t.objectStore('items'); for (const it of items) s.put(plain(it)); });
 const cleanName = s => String(s == null ? '' : s).replace(/\s+/g, ' ').trim().slice(0, 60);
-const plainF = f => ({ id: f.id, name: f.name, tags: f.tags.slice(), items: f.items.slice(), added: f.added });
+const plainF = f => ({ id: f.id, name: f.name, tags: f.tags.slice(), items: f.items.slice(), added: f.added, tg: f.tg || 0 });
 const putFolders = fs => txDone(DB.transaction('folders', 'readwrite'), t => { const s = t.objectStore('folders'); for (const f of fs) s.put(plainF(f)); });
 /* Files, folders and tag settings change together (a rename touches all three), so they are saved in one go or not at all. */
 const tagTx = (items, metaPut = [], metaDel = [], folders = []) => txDone(DB.transaction(['items', 'tags', 'folders'], 'readwrite'), t => {
@@ -268,6 +286,7 @@ function normalize(x) {
     id: x.id, kind: x.kind || 'image', mime: x.mime || '', name: String(x.name || 'untitled'), size: x.size || 0,
     w: x.w || 0, h: x.h || 0, dur: x.dur || 0, tags: Array.isArray(x.tags) ? x.tags.map(String) : [],
     added: x.added || 0, taken: x.taken || 0, thumb: !!x.thumb, tf: x.tf || 0, // tf: how many times making a video's preview has failed
+    tg: x.tg || 0, // when its tags last changed (0: before Shelf kept track)
   };
 }
 
@@ -275,17 +294,19 @@ function normalizeFolder(x) {
   if (!x || typeof x.id !== 'string') return null;
   const tags = [...new Set((Array.isArray(x.tags) ? x.tags : []).filter(t => typeof t === 'string').map(normTag).filter(Boolean))];
   const items = [...new Set((Array.isArray(x.items) ? x.items : []).filter(i => typeof i === 'string'))];
-  return { id: x.id, kind: 'folder', name: cleanName(x.name) || 'Folder', tags, items, added: x.added || 0, taken: x.added || 0 };
+  return { id: x.id, kind: 'folder', name: cleanName(x.name) || 'Folder', tags, items, added: x.added || 0, taken: x.added || 0, tg: x.tg || 0 };
 }
 
 async function setTags(id, tags) {
   const it = S.byId.get(id);
   if (!it) return;
-  const prev = it.tags;
+  const prev = it.tags, prevTg = it.tg;
   it.tags = tags.slice();
+  if (prev.length !== tags.length || prev.some((t, i) => t !== tags[i])) it.tg = Date.now();
+  retagItems();
   render();
   try { await putItems([it]); }
-  catch (e) { it.tags = prev; render(); toast("Couldn't save tags on this phone."); throw e; }
+  catch (e) { it.tags = prev; it.tg = prevTg; retagItems(); render(); toast("Couldn't save tags on this phone."); throw e; }
 }
 
 async function removeItems(ids) {
@@ -321,7 +342,7 @@ function settle() {
 }
 
 async function init() {
-  S.sort = ['added', 'taken', 'name'].includes(pref.get('sort', 'added')) ? pref.get('sort', 'added') : 'added';
+  S.sort = ['added', 'taken', 'name', 'tagged'].includes(pref.get('sort', 'added')) ? pref.get('sort', 'added') : 'added';
   try {
     DB = await openDB();
     S.items = (await dbAll('items')).map(normalize);
@@ -422,7 +443,7 @@ async function addFile(file, tags, stamp) {
   if (c.kind !== 'video') { try { t = await imageThumb(file); } catch (e) { /* no preview; the grid shows a placeholder */ } } // a video's preview is made after it is saved, so adding is only as slow as saving
   const id = newId();
   const blob = file.type === c.mime ? file : file.slice(0, file.size, c.mime);
-  const item = { id, kind: c.kind, mime: c.mime, name: (file.name || 'untitled').slice(0, 160), size: file.size, w: t.w, h: t.h, dur: t.dur || 0, tags: tags.slice(), added: stamp, taken: file.lastModified || stamp, thumb: !!t.blob };
+  const item = { id, kind: c.kind, mime: c.mime, name: (file.name || 'untitled').slice(0, 160), size: file.size, w: t.w, h: t.h, dur: t.dur || 0, tags: tags.slice(), added: stamp, taken: file.lastModified || stamp, thumb: !!t.blob, tg: tags.length ? Date.now() : 0 };
   await txDone(DB.transaction(['items', 'blobs', 'thumbs'], 'readwrite'), tr => {
     tr.objectStore('blobs').put(blob, id);
     if (t.blob) tr.objectStore('thumbs').put(t.blob, id);
@@ -638,9 +659,9 @@ function openBulkTag() {
     for (const it of items) {
       const next = [...new Set([...it.tags.filter(t => !drop.has(t)), ...add])];
       if (next.length === it.tags.length && next.every((t, i) => t === it.tags[i])) continue;
-      it.tags = next; changed.push(it);
+      it.tags = next; it.tg = Date.now(); changed.push(it);
     }
-    try { await putItems(changed); toast(`Updated ${plural(changed.length, 'item')}.`); setSelect(false); }
+    try { await putItems(changed); retagItems(); toast(`Updated ${plural(changed.length, 'item')}.`); setSelect(false); }
     catch (e) { toast("Couldn't save tags on this phone."); }
     sheetLocked = false; closeSheet(true); settle();
   }
@@ -726,7 +747,7 @@ async function deleteTag(tag) {
   for (const f of hitF) f.tags = f.tags.filter(t => t !== tag);
   S.meta.delete(tag);
   for (const set of [S.tags, S.anyTags, S.notTags]) set.delete(tag);
-  reindex(); // folder tags changed
+  resortFolders(); reindex(); retagItems(); // folder tags changed (and some files may have none left)
   settle();
   return hit.length + hitF.length;
 }
@@ -830,7 +851,7 @@ function confirmMerge(old, nn, fromList) {
    A folder has a name, its own tags, and holds files in an order you choose. A file can be in any number of folders.
    Files in folders still show in the main grid; the Folders button on the filter row shows the folders themselves. */
 function afterFolders() {
-  resortFolders(); reindex(); settle();
+  resortFolders(); reindex(); retagItems(); settle();
   if (S.viewing) renderViewerFolders(S.viewing);
 }
 async function saveFolder(f, patch) { // write first, then change what is on screen: a failure changes nothing
@@ -840,7 +861,7 @@ async function saveFolder(f, patch) { // write first, then change what is on scr
 }
 async function createFolder(name, tags = []) {
   const now = Date.now();
-  const f = { id: newId(), kind: 'folder', name: cleanName(name) || 'Folder', tags: tags.slice(), items: [], added: now, taken: now };
+  const f = { id: newId(), kind: 'folder', name: cleanName(name) || 'Folder', tags: tags.slice(), items: [], added: now, taken: now, tg: tags.length ? now : 0 };
   await putFolders([f]);
   S.folders.push(f);
   afterFolders();
@@ -851,7 +872,14 @@ async function addToFolder(f, ids) {
   const have = new Set(f.items), add = [];
   for (const id of ids) if (S.byId.has(id) && !have.has(id)) { have.add(id); add.push(id); }
   if (!add.length) return 0;
-  await saveFolder(f, { items: f.items.concat(add) });
+  const items = f.items.concat(add);
+  const gain = f.tags.length ? add.map(id => S.byId.get(id)).filter(it => f.tags.some(t => !tagsOf(it).includes(t))) : []; // files that get a tag from this folder were just tagged
+  if (gain.length) {
+    const now = Date.now();
+    await tagTx(gain.map(it => ({ ...it, tg: now })), [], [], [{ ...f, items }]); // together, or not at all
+    for (const it of gain) it.tg = now;
+    f.items = items; afterFolders();
+  } else await saveFolder(f, { items });
   return add.length;
 }
 async function removeFromFolder(f, ids) {
@@ -1124,7 +1152,7 @@ function openFolderEdit(f) {
   const ed = TagEditor({
     tags: f.tags, commitOnBlur: true, placeholder: 'Add a tag',
     onChange: async tags => {
-      try { await saveFolder(f, { tags }); } catch (e) { toast("Couldn't save tags on this phone."); ed.setTags(f.tags); }
+      try { await saveFolder(f, { tags, tg: Date.now() }); } catch (e) { toast("Couldn't save tags on this phone."); ed.setTags(f.tags); }
     },
   });
   const arrange = Object.entries(ARRANGE).map(([how, [label]]) => h('button', { class: 'chip', type: 'button', disabled: f.items.length < 2, onclick: () => confirmArrange(f, how, label) }, label));
@@ -1177,7 +1205,7 @@ async function openInfo() {
   const u = S.usage;
   const meter = h('div', { class: 'meter' }, h('i'));
   if (u && u.quota) meter.firstChild.style.width = Math.min(100, libBytes() / u.quota * 100) + '%';
-  const sorts = [['added', 'Newest added'], ['taken', 'Date taken'], ['name', 'Name']];
+  const sorts = [['added', 'Newest added'], ['taken', 'Date taken'], ['name', 'Name'], ['tagged', 'Last tagged']];
   openSheet('Library', [
     h('section', null,
       h('div', { class: 'lab' }, 'On this phone'),
@@ -1207,7 +1235,8 @@ async function openInfo() {
       h('div', { class: 'opts' }, sorts.map(([k, label]) => h('button', {
         class: 'chip', type: 'button', 'aria-pressed': String(S.sort === k),
         onclick: () => { S.sort = k; pref.set('sort', k); resort(); render(); openInfo(); },
-      }, label)))),
+      }, label))),
+      S.sort === 'tagged' ? h('p', { class: 'small' }, 'Files tagged most recently come first. The longer since a file was tagged, the farther down it is. Files tagged before this was added come after the ones tagged since, and files with no tags at all are last.') : null),
     h('section', null,
       h('p', { class: 'small' }, 'Nothing is uploaded. Files and tags stay on this phone. Deleting the app or clearing its data erases the library, so use Share to save copies of anything you cannot lose.')),
     h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => closeSheet() }, 'Close')),
@@ -1223,13 +1252,13 @@ function backupName() {
   return 'shelf-tags-' + d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0') + '.json';
 }
 function backupText() {
-  const rows = S.items.filter(it => it.tags.length).map(it => JSON.stringify({ id: it.id, name: it.name, kind: it.kind, size: it.size, tags: it.tags }));
+  const rows = S.items.filter(it => it.tags.length).map(it => JSON.stringify({ id: it.id, name: it.name, kind: it.kind, size: it.size, tags: it.tags, ...(it.tg ? { tg: it.tg } : {}) }));
   const used = tagCounts(); // settings of tags no file has any more are not worth keeping
   const look = [...S.meta.values()].filter(m => used.has(m.name)).sort((a, b) => a.name.localeCompare(b.name)).map(m => JSON.stringify({ name: m.name, color: m.color, star: m.star, fav: m.fav }));
   // A file in many folders is written once, in "files"; each folder lists its files as places in that list, in the folder's order. That keeps the backup small when there are thousands of folders.
   const place = new Map(), table = [];
   const placeOf = it => { let i = place.get(it.id); if (i == null) { i = table.length; place.set(it.id, i); table.push(JSON.stringify({ id: it.id, name: it.name, kind: it.kind, size: it.size })); } return i; };
-  const fol = S.folders.map(f => JSON.stringify({ id: f.id, name: f.name, tags: f.tags, added: f.added, items: f.items.map(id => S.byId.get(id)).filter(Boolean).map(placeOf) }));
+  const fol = S.folders.map(f => JSON.stringify({ id: f.id, name: f.name, tags: f.tags, added: f.added, ...(f.tg ? { tg: f.tg } : {}), items: f.items.map(id => S.byId.get(id)).filter(Boolean).map(placeOf) }));
   const folders = fol.length ? '"files": [\n' + table.join(',\n') + '\n],\n"folders": [\n' + fol.join(',\n') + '\n],\n' : ''; // left out when there are no folders, so older backups look the same
   return { count: rows.length, looks: look.length, folders: fol.length, text: '{\n"app": "media-shelf",\n"format": 1,\n"saved": ' + JSON.stringify(new Date().toISOString()) + ',\n"tags": [\n' + look.join(',\n') + '\n],\n' + folders + '"items": [\n' + rows.join(',\n') + '\n]\n}\n' };
 }
@@ -1267,7 +1296,7 @@ function readBackup(data) {
   for (const x of data.items) {
     if (!x || typeof x.name !== 'string' || !Array.isArray(x.tags)) continue;
     const tags = [...new Set(x.tags.filter(t => typeof t === 'string').map(normTag).filter(Boolean))];
-    if (tags.length) rows.push({ id: typeof x.id === 'string' ? x.id : '', name: x.name, kind: x.kind, size: Number(x.size) || 0, tags });
+    if (tags.length) rows.push({ id: typeof x.id === 'string' ? x.id : '', name: x.name, kind: x.kind, size: Number(x.size) || 0, tags, tg: Number(x.tg) || 0 });
   }
   const looks = [];
   for (const x of Array.isArray(data.tags) ? data.tags : []) { const m = normMeta(x); if (m) looks.push(m); } // older backups have no tag settings
@@ -1278,7 +1307,7 @@ function readBackup(data) {
     if (!x || typeof x.name !== 'string') continue;
     const tags = [...new Set((Array.isArray(x.tags) ? x.tags : []).filter(t => typeof t === 'string').map(normTag).filter(Boolean))];
     const items = (Array.isArray(x.items) ? x.items : []).map(fileOf).filter(y => y && typeof y.name === 'string').map(y => ({ id: typeof y.id === 'string' ? y.id : '', name: y.name, kind: y.kind, size: Number(y.size) || 0 }));
-    folders.push({ id: typeof x.id === 'string' ? x.id : '', name: cleanName(x.name) || 'Folder', tags, items, added: Number(x.added) || 0 });
+    folders.push({ id: typeof x.id === 'string' ? x.id : '', name: cleanName(x.name) || 'Folder', tags, items, added: Number(x.added) || 0, tg: Number(x.tg) || 0 });
   }
   return { saved: Date.parse(data.saved), rows, looks, folders };
 }
@@ -1286,7 +1315,7 @@ const group = (list, key) => { const m = new Map(); for (const x of list) { cons
 /* Work out which backed-up tags belong on which files here. Tags are only ever added, never removed. */
 function planRestore(rows) {
   const free = new Set(S.items.map(it => it.id)), pairs = [];
-  const take = (r, it) => { free.delete(it.id); pairs.push({ it, tags: r.tags }); };
+  const take = (r, it) => { free.delete(it.id); pairs.push({ it, tags: r.tags, tg: r.tg }); };
   const left = [];
   for (const r of rows) { const it = r.id ? S.byId.get(r.id) : null; if (it && free.has(it.id)) take(r, it); else left.push(r); } // the same item
   const sig = group(S.items.filter(it => free.has(it.id)), it => it.name + '\n' + it.size);
@@ -1299,7 +1328,7 @@ function planRestore(rows) {
     if (a && a.length === 1 && b.length === 1 && a[0].kind === r.kind && free.has(a[0].id)) take(r, a[0]); else missing++;
   }
   const updates = [];
-  for (const { it, tags } of pairs) if (tags.some(t => !it.tags.includes(t))) updates.push({ it, next: [...new Set([...it.tags, ...tags])] });
+  for (const { it, tags, tg } of pairs) if (tags.some(t => !it.tags.includes(t))) updates.push({ it, next: [...new Set([...it.tags, ...tags])], tg: Math.max(it.tg || 0, tg || 0) }); // a restored file keeps the time it was tagged, when the backup knows it
   return { matched: pairs.length, updates, missing };
 }
 /* Colors, stars and hearts from a backup go to tags on this shelf (after the restore) that have no settings yet. Settings made here are never overwritten. */
@@ -1348,14 +1377,14 @@ async function onBackupFile(file) {
     sheetLocked = true; go.disabled = true; go.textContent = 'Saving…';
     try {
       const now = Date.now();
-      const made = newF.map(p => ({ id: p.bf.id && !S.fById.has(p.bf.id) ? p.bf.id : newId(), kind: 'folder', name: p.bf.name, tags: p.bf.tags.slice(), items: p.files.slice(), added: p.bf.added || now, taken: p.bf.added || now }));
-      const grown = oldF.map(p => ({ f: p.folder, tags: [...p.folder.tags, ...p.addTags], items: [...p.folder.items, ...p.addFiles] }));
-      await tagTx(plan.updates.map(u => ({ ...u.it, tags: u.next })), looks, [], [...made, ...grown.map(g => ({ ...g.f, tags: g.tags, items: g.items }))]);
-      for (const u of plan.updates) u.it.tags = u.next;
+      const made = newF.map(p => ({ id: p.bf.id && !S.fById.has(p.bf.id) ? p.bf.id : newId(), kind: 'folder', name: p.bf.name, tags: p.bf.tags.slice(), items: p.files.slice(), added: p.bf.added || now, taken: p.bf.added || now, tg: p.bf.tg || 0 }));
+      const grown = oldF.map(p => ({ f: p.folder, tags: [...p.folder.tags, ...p.addTags], items: [...p.folder.items, ...p.addFiles], tg: p.addTags.length ? Math.max(p.folder.tg || 0, p.bf.tg || 0) : p.folder.tg || 0 }));
+      await tagTx(plan.updates.map(u => ({ ...u.it, tags: u.next, tg: u.tg })), looks, [], [...made, ...grown.map(g => ({ ...g.f, tags: g.tags, items: g.items, tg: g.tg }))]);
+      for (const u of plan.updates) { u.it.tags = u.next; u.it.tg = u.tg; }
       for (const m of looks) S.meta.set(m.name, m);
-      for (const g of grown) { g.f.tags = g.tags; g.f.items = g.items; }
+      for (const g of grown) { g.f.tags = g.tags; g.f.items = g.items; g.f.tg = g.tg; }
       S.folders.push(...made);
-      resortFolders(); reindex();
+      resortFolders(); reindex(); retagItems();
       toast(plan.updates.length ? `Restored tags on ${plural(plan.updates.length, 'file')}.` : fp.plan.length ? `Restored ${plural(fp.plan.length, 'folder')}.` : `Restored the look of ${plural(looks.length, 'tag')}.`);
     } catch (e) { toast("Couldn't save tags on this phone."); }
     sheetLocked = false; closeSheet(true); settle();
