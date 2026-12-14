@@ -2228,12 +2228,21 @@ document.addEventListener('keydown', e => {
   }
 });
 
-/* keep sheets and the viewer panel above the on-screen keyboard */
+/* Keep the viewer and the sheets inside the part of the screen that is really visible. When the on-screen keyboard opens, the
+   phone reports a shorter visible area and may also slide the page up to keep the text box in view; the viewer and sheets are
+   then placed exactly on that area (top and height) instead of on the whole screen, so nothing ends up above or under it. */
 if (window.visualViewport) {
-  const vv = window.visualViewport;
-  const fit = () => document.documentElement.style.setProperty('--kb', Math.max(0, window.innerHeight - vv.height - vv.offsetTop) + 'px');
+  const vv = window.visualViewport, root = document.documentElement;
+  const fit = () => {
+    const up = window.innerHeight - vv.height > 150 && vv.scale < 1.05; // a keyboard, not a pinched page or a toolbar that came and went
+    if (up) { root.style.setProperty('--vvt', Math.max(0, Math.round(vv.offsetTop)) + 'px'); root.style.setProperty('--vvh', Math.round(vv.height) + 'px'); }
+    else { root.style.removeProperty('--vvt'); root.style.removeProperty('--vvh'); }
+    root.classList.toggle('kb', up);
+  };
   vv.addEventListener('resize', fit); vv.addEventListener('scroll', fit);
 }
+// tapping the picture while the keyboard is up puts the keyboard away
+$('vStage').addEventListener('pointerdown', () => { const a = document.activeElement; if (a && a.matches && a.matches('input, textarea') && $('vPanel').contains(a)) a.blur(); }, { passive: true });
 
 render();
 init();

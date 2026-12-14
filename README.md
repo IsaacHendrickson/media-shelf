@@ -81,6 +81,12 @@ To zoom, pinch with two fingers or double-tap a photo (double-tap again to zoom 
 zoomed in, drag with one finger to look around; zoom back out to swipe to the next file. On a
 computer, use ctrl + scroll or the + / - / 0 keys. Videos keep their own controls.
 
+**Typing a tag with the keyboard up:** the viewer shrinks to the part of the screen above the
+keyboard (even when the phone slides the page up to keep the box in view), the tags panel gets
+smaller so the picture keeps about half of that space, and the tags and suggestions each sit on
+one line you can swipe sideways. Tap the picture to put the keyboard away. Sheets (such as the
+folder list) fit above the keyboard the same way.
+
 ## Big libraries
 The grid only draws the rows near the screen (the rest is empty space of the same height), so
 scrolling stays smooth however many files there are. Searching, tag filters, renaming a tag and

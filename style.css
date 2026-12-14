@@ -112,7 +112,7 @@ button,input{font:inherit;color:inherit}
 .toast{position:fixed;left:50%;bottom:calc(84px + env(safe-area-inset-bottom));z-index:70;transform:translateX(-50%);max-width:min(92vw,420px);padding:10px 14px;border-radius:8px;background:var(--ink);color:var(--bg);font:500 13px/1.35 var(--display);box-shadow:0 6px 20px rgba(0,0,0,.3)}
 
 /* viewer */
-.viewer{position:fixed;inset:0;z-index:40;display:flex;flex-direction:column;padding-bottom:var(--kb,0px);background:#07080a;color:#f2f3f5}
+.viewer{position:fixed;inset:0;top:var(--vvt,0px);height:var(--vvh,auto);z-index:40;display:flex;flex-direction:column;background:#07080a;color:#f2f3f5}
 .v-top{display:flex;align-items:center;gap:0;padding:calc(6px + env(safe-area-inset-top)) 6px 6px}
 .v-top .icon-btn{color:#f2f3f5}
 .v-name{flex:1;min-width:0;padding-left:4px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font:600 14px var(--display)}
@@ -134,6 +134,12 @@ button,input{font:inherit;color:inherit}
 .v-panel.folded .v-fold{margin:0}
 .v-panel.folded .v-fold svg{transform:rotate(180deg)}
 .v-panel.folded .v-body{display:none}
+/* keyboard up: the panel gives the picture room — a smaller panel, the file facts and folders tucked away, tags and suggestions on one line each */
+.kb .v-panel{max-height:38%}
+.kb .v-meta,.kb .v-folders{display:none}
+.kb .v-panel .ed-chips{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}
+.kb .v-panel .ed-chips::-webkit-scrollbar{display:none}
+.kb .v-panel .ed-chips .tag{flex:none}
 .v-meta{margin:0 0 10px;font:400 11px var(--mono);letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
 .lab{margin:0 0 6px;font:500 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
 
@@ -148,7 +154,7 @@ button,input{font:inherit;color:inherit}
 .ed-sugg{display:flex;flex-wrap:wrap;gap:6px}
 
 /* sheets */
-.scrim{position:fixed;inset:0;z-index:50;display:flex;align-items:flex-end;justify-content:center;padding-bottom:var(--kb,0px);background:rgba(5,7,10,.55)}
+.scrim{position:fixed;inset:0;top:var(--vvt,0px);height:var(--vvh,auto);z-index:50;display:flex;align-items:flex-end;justify-content:center;background:rgba(5,7,10,.55)}
 .sheet{width:100%;max-width:560px;max-height:88%;overflow:auto;padding:4px 16px calc(18px + env(safe-area-inset-bottom));border-radius:16px 16px 0 0;background:var(--surface);animation:rise .22s ease-out}
 @keyframes rise{from{transform:translateY(24px);opacity:0}to{transform:none;opacity:1}}
 .sheet-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
