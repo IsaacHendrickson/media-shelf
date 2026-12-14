@@ -64,6 +64,8 @@ button,input{font:inherit;color:inherit}
 .tag[data-state="not"] .nm{text-decoration:line-through}
 .tag .op{font-style:normal;font-weight:600;opacity:.8}
 .tag.fixed{cursor:default;padding-right:20px}
+.tag.from{opacity:.72}
+.tag.from svg{flex:none;margin-left:-2px}
 .tag.strike{background:var(--danger);color:#fff;text-decoration:line-through}
 .x{display:grid;place-items:center;width:26px;height:30px;margin:0 -8px 0 -2px;padding:0;border:0;background:none;color:inherit;opacity:.75;cursor:pointer}
 

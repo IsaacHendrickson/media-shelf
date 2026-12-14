@@ -66,7 +66,7 @@ function toast(msg) {
 }
 
 /* ---------- state ---------- */
-const S = { mode: 'connecting', items: [], byId: new Map(), folders: [], fById: new Map(), inF: new Map(), scope: new Set(), folder: null, adding: null, stack: [], reorder: false, lift: null, rail: new Map(), meta: new Map(), q: '', type: 'all', tags: new Set(), anyTags: new Set(), notTags: new Set(), tagMode: 'all', untagged: false, select: false, picked: new Set(), viewing: null, viewList: [], usage: null, sort: 'added' };
+const S = { mode: 'connecting', items: [], byId: new Map(), folders: [], fById: new Map(), inF: new Map(), ft: new Map(), scope: new Set(), folder: null, adding: null, stack: [], reorder: false, lift: null, rail: new Map(), meta: new Map(), q: '', type: 'all', tags: new Set(), anyTags: new Set(), notTags: new Set(), tagMode: 'all', untagged: false, select: false, picked: new Set(), viewing: null, viewList: [], usage: null, sort: 'added' };
 let DB = null, viewerEd = null, viewerLast = null, sheetLast = null, sheetLocked = false, sheetAt = 0;
 const tiles = new Map();
 
@@ -77,23 +77,44 @@ const CMP = {
   name: (a, b) => COLL.compare(a.name, b.name),
 };
 function resortFolders() { S.folders.sort(CMP[S.sort]); S.fById = new Map(S.folders.map(f => [f.id, f])); }
-function reindex() { // file id -> the folders it is in, in the folder list's order (a file in no folder is not in the map)
+function reindex() { // S.inF: file id -> the folders it is in, in the folder list's order (a file in no folder is not in the map). S.ft: file id -> the tags its folders give it.
+  const m = new Map(), ft = new Map();
+  for (const f of S.folders) {
+    const tagged = f.tags.length > 0;
+    for (const id of f.items) {
+      const a = m.get(id); if (a) a.push(f); else m.set(id, [f]);
+      if (tagged) { const g = ft.get(id); if (!g) ft.set(id, f.tags.slice()); else for (const t of f.tags) if (!g.includes(t)) g.push(t); }
+    }
+  }
+  S.inF = m; S.ft = ft;
+}
+/* Everything an entry is tagged with. A file has its own tags and also the tags of every folder it is in (while it is in them); a folder has
+   just its own. Nothing is written onto the file for this. Never change the list this returns: it can be the entry's own. */
+function tagsOf(e) {
+  const g = S.ft.get(e.id);
+  if (!g) return e.tags;
+  let out = null;
+  for (const t of g) if (!e.tags.includes(t)) (out || (out = e.tags.slice())).push(t);
+  return out || e.tags;
+}
+/* The tags a file gets only from its folders, with the folders they come from (what the viewer lists as "from folders"). */
+function inheritedOf(it) {
   const m = new Map();
-  for (const f of S.folders) for (const id of f.items) { const a = m.get(id); if (a) a.push(f); else m.set(id, [f]); }
-  S.inF = m;
+  for (const f of S.inF.get(it.id) || []) for (const t of f.tags) if (!it.tags.includes(t)) { const a = m.get(t); if (a) a.push(f.name); else m.set(t, [f.name]); }
+  return [...m].map(([t, from]) => [t, from.join(', ')]).sort((a, b) => byRank([a[0], 1], [b[0], 1]));
 }
 function resort() { S.items.sort(CMP[S.sort]); S.byId = new Map(S.items.map(i => [i.id, i])); resortFolders(); reindex(); }
 
-/* Files and folders each have their own tags. kind = 'file' or 'folder' counts just those; no kind counts both. */
+/* kind = 'file' counts the tags files have (their own and their folders'), 'folder' the tags on folders; no kind counts both. */
 function tagCounts(kind) {
   const m = new Map();
-  if (kind !== 'folder') for (const it of S.items) for (const t of it.tags) m.set(t, (m.get(t) || 0) + 1);
+  if (kind !== 'folder') for (const it of S.items) for (const t of tagsOf(it)) m.set(t, (m.get(t) || 0) + 1);
   if (kind !== 'file') for (const f of S.folders) for (const t of f.tags) m.set(t, (m.get(t) || 0) + 1);
   return m;
 }
 function useOf(tag) { // where a tag is used, in words
   let files = 0, folders = 0;
-  for (const it of S.items) if (it.tags.includes(tag)) files++;
+  for (const it of S.items) if (tagsOf(it).includes(tag)) files++; // including files that have it through a folder
   for (const f of S.folders) if (f.tags.includes(tag)) folders++;
   return { files, folders, total: files + folders, text: [files && plural(files, 'file'), folders && plural(folders, 'folder')].filter(Boolean).join(' and ') };
 }
@@ -151,7 +172,7 @@ function parseQuery(q) {
   }
   return groups;
 }
-const termHit = (it, name, t) => (!t.tagOnly && name.includes(t.w)) || it.tags.some(g => g.includes(t.w));
+const termHit = (it, name, t) => (!t.tagOnly && name.includes(t.w)) || tagsOf(it).some(g => g.includes(t.w));
 
 /* What the filters start from: the files (or, in a folder, its files in the folder's own order). With the Loose files / In folders /
    Folders buttons on, it is just the kinds picked: loose = in no folder, in folders = in at least one, folders = the folders themselves.
@@ -179,17 +200,18 @@ function pool() {
 const typeOk = e => e.kind === 'folder' ? e.items.some(id => (S.byId.get(id) || {}).kind === S.type) : e.kind === S.type; // a folder counts if it holds one
 function railCounts(P) { // the tags in the pool and how many entries have each
   const m = new Map();
-  for (const e of P) for (const t of e.tags) m.set(t, (m.get(t) || 0) + 1);
+  for (const e of P) for (const t of tagsOf(e)) m.set(t, (m.get(t) || 0) + 1);
   return m;
 }
 function visible(P = pool()) {
   const groups = parseQuery(S.q), any = [...S.anyTags], none = [...S.notTags];
   return P.filter(it => {
     if (S.type !== 'all' && !typeOk(it)) return false;
-    if (S.untagged && it.tags.length) return false;
-    for (const t of S.tags) if (!it.tags.includes(t)) return false;
-    if (any.length && !any.some(t => it.tags.includes(t))) return false;
-    for (const t of none) if (it.tags.includes(t)) return false;
+    const tg = (S.untagged || S.tags.size || any.length || none.length) ? tagsOf(it) : null;
+    if (S.untagged && tg.length) return false;
+    for (const t of S.tags) if (!tg.includes(t)) return false;
+    if (any.length && !any.some(t => tg.includes(t))) return false;
+    for (const t of none) if (tg.includes(t)) return false;
     if (groups.length) {
       const name = it.name.toLowerCase();
       for (const g of groups) if (!g.some(t => termHit(it, name, t) !== t.neg)) return false;
@@ -295,6 +317,7 @@ function settle() {
     const next = S.viewList.slice(i + 1).find(id => S.byId.has(id)) || S.viewList.slice(0, Math.max(i, 0)).reverse().find(id => S.byId.has(id));
     if (next) { S.viewing = next; showViewer(); } else closeViewer();
   }
+  if (S.viewing && S.byId.has(S.viewing)) syncViewerTags();
 }
 
 async function init() {
@@ -476,7 +499,7 @@ function explain(e) {
 
 /* ---------- tag editor (viewer and sheets) ---------- */
 function TagEditor({ tags = [], onChange = () => {}, placeholder = 'Add a tag', commitOnBlur = false, kind = 'file' }) {
-  let list = tags.slice();
+  let list = tags.slice(), inh = []; // inh: [tag, folder names] the item gets from its folders: shown after its own, not editable here
   const chips = h('div', { class: 'ed-chips' });
   const input = h('input', { class: 'ed-input', type: 'text', placeholder, enterkeyhint: 'done', autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', maxlength: '40', 'aria-label': 'Add a tag' });
   const sugg = h('div', { class: 'ed-sugg', role: 'group', 'aria-label': 'Suggested tags' });
@@ -484,9 +507,10 @@ function TagEditor({ tags = [], onChange = () => {}, placeholder = 'Add a tag', 
   function paint() {
     chips.replaceChildren(...list.map(t => h('span', { class: 'tag fixed' + colorClass(t), style: colorStyle(t) }, t, heart(t),
       h('button', { class: 'x', type: 'button', 'aria-label': 'Remove tag ' + t, onclick: () => { list = list.filter(x => x !== t); paint(); onChange(list.slice()); } }, icon('close', 12)))));
-    if (!list.length) chips.append(h('span', { class: 'hint' }, 'No tags yet'));
+    chips.append(...inh.map(([t, from]) => h('span', { class: 'tag fixed from' + colorClass(t), style: colorStyle(t), title: 'From the folder ' + from, 'aria-label': `${t}, from the folder ${from}` }, icon('folder', 12), t, heart(t))));
+    if (!list.length && !inh.length) chips.append(h('span', { class: 'hint' }, 'No tags yet'));
     const q = normTag(input.value);
-    const opts = [...tagCounts(kind)].filter(([t]) => !list.includes(t) && (!q || t.includes(q))).sort(byRank).slice(0, 10); // favorites first; files and folders suggest their own tags
+    const opts = [...tagCounts(kind)].filter(([t]) => !list.includes(t) && !inh.some(x => x[0] === t) && (!q || t.includes(q))).sort(byRank).slice(0, 10); // favorites first; files and folders suggest their own tags
     sugg.replaceChildren(...opts.map(([t]) => h('button', { class: 'tag sug' + colorClass(t), style: colorStyle(t), type: 'button', onpointerdown: e => e.preventDefault(), onmousedown: e => e.preventDefault(), onclick: () => add(t) }, '+ ' + t, heart(t))));
   }
   function add(raw) {
@@ -511,6 +535,7 @@ function TagEditor({ tags = [], onChange = () => {}, placeholder = 'Add a tag', 
     el: h('div', { class: 'ed' }, chips, h('div', { class: 'ed-row' }, input, addBtn), sugg),
     getTags: () => list.slice(),
     setTags: t => { list = t.slice(); paint(); },
+    setInherited: l => { inh = l; paint(); },
     commit, focus: () => input.focus(),
   };
 }
@@ -621,6 +646,7 @@ function openBulkTag() {
   }
   openSheet(`Tag ${plural(items.length, 'item')}`, [
     h('section', null, h('div', { class: 'lab' }, 'Add to all'), ed.el),
+    items.some(it => inheritedOf(it).length) ? h('p', { class: 'small' }, "Some of these also have tags from their folders. Those are not listed here: change them on the folder.") : null,
     have.size ? h('section', null, h('div', { class: 'lab' }, 'Already on these, tap to remove'),
       h('div', { class: 'ed-chips' }, [...have].sort(byRank).map(([t, c]) => h('button', {
         class: 'tag' + colorClass(t), style: colorStyle(t), type: 'button', 'aria-pressed': 'false',
@@ -687,6 +713,7 @@ async function renameTag(old, raw) {
   for (const c of changedF) c.f.tags = c.next;
   S.meta.delete(old); if (keep) S.meta.set(nn, keep);
   for (const set of [S.tags, S.anyTags, S.notTags]) if (set.delete(old)) set.add(nn);
+  reindex(); // folder tags changed
   settle();
   return nn;
 }
@@ -699,6 +726,7 @@ async function deleteTag(tag) {
   for (const f of hitF) f.tags = f.tags.filter(t => t !== tag);
   S.meta.delete(tag);
   for (const set of [S.tags, S.anyTags, S.notTags]) set.delete(tag);
+  reindex(); // folder tags changed
   settle();
   return hit.length + hitF.length;
 }
@@ -952,7 +980,7 @@ function renderFolderBar() {
 
 function openNewFolder(openAfter) {
   const name = h('input', { class: 'ed-input', type: 'text', placeholder: 'Folder name', maxlength: '60', autocomplete: 'off', autocapitalize: 'sentences', enterkeyhint: 'done', 'aria-label': 'Folder name' });
-  const ed = TagEditor({ kind: 'folder', placeholder: 'Type a tag, press Enter' });
+  const ed = TagEditor({ placeholder: 'Type a tag, press Enter' });
   const go = h('button', { class: 'btn primary', type: 'button', onclick: run }, 'Create');
   async function run() {
     const n = cleanName(name.value);
@@ -1094,7 +1122,7 @@ function openFolderEdit(f) {
     try { await saveFolder(f, { name: v }); toast(`Renamed to “${v}”.`); openFolderEdit(f); } catch (e) { toast("Couldn't save that on this phone."); }
   }
   const ed = TagEditor({
-    kind: 'folder', tags: f.tags, commitOnBlur: true, placeholder: 'Add a tag',
+    tags: f.tags, commitOnBlur: true, placeholder: 'Add a tag',
     onChange: async tags => {
       try { await saveFolder(f, { tags }); } catch (e) { toast("Couldn't save tags on this phone."); ed.setTags(f.tags); }
     },
@@ -1102,7 +1130,7 @@ function openFolderEdit(f) {
   const arrange = Object.entries(ARRANGE).map(([how, [label]]) => h('button', { class: 'chip', type: 'button', disabled: f.items.length < 2, onclick: () => confirmArrange(f, how, label) }, label));
   openSheet('Edit folder', [
     h('section', null, h('div', { class: 'lab' }, 'Name'), h('div', { class: 'ed-row' }, name, rename)),
-    h('section', null, h('div', { class: 'lab' }, 'Tags on the folder'), ed.el, h('p', { class: 'small' }, "A folder's tags find the folder. The files inside keep tags of their own.")),
+    h('section', null, h('div', { class: 'lab' }, 'Tags on the folder'), ed.el, h('p', { class: 'small' }, "Every file in the folder has these tags too, as long as it is in the folder. They are not copied onto the files, so taking a tag off the folder takes it off them.")),
     h('section', null, h('div', { class: 'lab' }, 'Put the files in order'), h('div', { class: 'opts' }, arrange), h('p', { class: 'small' }, 'Or use Reorder on the folder to move files one at a time.')),
     h('div', { class: 'row' }, h('button', { class: 'btn danger-o', type: 'button', onclick: () => confirmDeleteFolder(f) }, 'Delete folder'), h('button', { class: 'btn primary', type: 'button', onclick: () => { ed.commit(); closeSheet(); } }, 'Done')),
   ]);
@@ -1543,15 +1571,21 @@ function syncHeader() {
   $('vMeta').textContent = [KIND[it.kind], fmtSize(it.size), it.w ? it.w + '×' + it.h : '', it.kind === 'video' && it.dur ? fmtDur(it.dur) : '', fmtDate(it.taken || it.added)].filter(Boolean).join(' · ');
   viewerEd = TagEditor({
     tags: it.tags, commitOnBlur: true, placeholder: 'Add a tag',
-    onChange: tags => { setTags(id, tags).then(foldCount).catch(() => { const cur = S.byId.get(id); if (cur && viewerEd && S.viewing === id) viewerEd.setTags(cur.tags); }); },
+    onChange: tags => { setTags(id, tags).then(syncViewerTags).catch(() => { const cur = S.byId.get(id); if (cur && viewerEd && S.viewing === id) viewerEd.setTags(cur.tags); }); },
   });
   $('vTags').replaceChildren(viewerEd.el);
   renderViewerFolders(id);
+  syncViewerTags();
+}
+/* The tags the file gets from its folders, and the count on the folded bar. */
+function syncViewerTags() {
+  const it = S.byId.get(S.viewing);
+  if (viewerEd && it) viewerEd.setInherited(inheritedOf(it));
   foldCount();
 }
 /* The Tags panel under the photo can be folded away to leave just a slim bar (and the choice is remembered). */
 function foldCount() {
-  const it = S.byId.get(S.viewing), n = it ? it.tags.length : 0;
+  const it = S.byId.get(S.viewing), n = it ? tagsOf(it).length : 0;
   $('vFoldN').textContent = n ? String(n) : '';
 }
 function setFold(on) {
@@ -1792,7 +1826,7 @@ function renderChips(P = []) {
   if (S.mode === 'ready' && (S.items.length || S.folders.length)) {
     frag.append(h('span', { class: 'sep', 'aria-hidden': 'true' }));
     let untagged = 0;
-    for (const it of P) if (!it.tags.length) untagged++;
+    for (const it of P) if (!tagsOf(it).length) untagged++;
     if (untagged) frag.append(h('button', { class: 'tag', type: 'button', 'aria-pressed': String(S.untagged), onclick: () => { S.untagged = !S.untagged; refilter(); $('chips').scrollLeft = 0; } }, 'untagged', h('b', null, untagged)));
     const rank = t => ({ all: 0, any: 1, not: 2 })[tagState(t)] ?? 3; // chips that are on come first: required, any of, left out
     const counts = new Map(S.rail);
@@ -1910,7 +1944,7 @@ function folderThumbOut(t) {
 }
 /* The corner flag: the colors of this file's starred tags, up to three, favorites first. */
 function flagColors(it) {
-  const hit = it.tags.filter(isStar).sort((a, b) => (isFav(b) - isFav(a)) || a.localeCompare(b));
+  const hit = tagsOf(it).filter(isStar).sort((a, b) => (isFav(b) - isFav(a)) || a.localeCompare(b));
   const out = [];
   for (const t of hit) { const c = tagColor(t); if (c && !out.includes(c)) out.push(c); if (out.length === 3) break; }
   return out;

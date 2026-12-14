@@ -62,8 +62,16 @@ number of folders, and files in folders still show in the main grid.
   matches, you can create a folder with what you typed.
 - **Look at them:** the *Show* row picks what you see. **Loose files** = files in no folder, **In folders** =
   files in at least one folder, **Folders** = the folders themselves. Turn on any mix (none on = every
-  file). Folder tags and names are searched like file tags and names; a folder's tags never count as
-  tags on the files inside it, and the tag row shows the tags of whatever is being shown.
+  file). Folder names and tags are searched like file names and tags, and the tag row shows the tags of
+  whatever is being shown.
+- **Folder tags are shared with the files inside.** A file counts as having its own tags plus the tags
+  of every folder it is in, for as long as it is in them. That holds everywhere a tag is used: search
+  (`#tag`, `-tag`, `or`), the tag row and its counts, "untagged", the starred-tag corner colour, tag
+  suggestions and the tag count in the viewer. Nothing is copied onto the files: take a tag off the
+  folder, or the file out of the folder, and it goes away; a file in two folders gets both folders'
+  tags. In the viewer the tags from folders are the dimmer chips with a folder icon, after the file's
+  own tags; you change them on the folder, not on the file. Renaming or deleting a tag in *Manage tags*
+  changes it on folders too, and the file counts there include files that have it through a folder.
 - **Inside a folder:** the files are in the folder's order and the viewer swipes through them in that
   order. **Add from shelf** picks existing files, **ADD** imports new ones straight into it, **Edit
   folder** renames it, edits its tags, sorts it (A to Z, by date, reverse) or deletes it (the files stay
